@@ -1172,6 +1172,12 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int n_in_i4 = n_in >> 4;
     const int4* DF2_PDL_RESTRICT xq4 = reinterpret_cast<const int4*>(xq);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    // Restore the fork's read-only load schedule for Ada Q4 TC context projection.
+#define DF2_TC_LOAD(x) (Q4 ? __ldg(&(x)) : (x))
+#else
+#define DF2_TC_LOAD(x) (x)
+#endif
 
     pdl_wait();
     for (int st = 0; st < steps; ++st) {
@@ -1180,12 +1186,12 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
         for (int i = tid; i < tot_i4; i += 128) {
             const int c = i >> 5;
             const int k4 = i & 31;
-            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = DF2_TC_LOAD(xq4[(size_t) c * n_in_i4 + st * 32 + k4]);
         }
         if (tid < ncols * 16) {
             const int c = tid >> 4;
             const int bi = tid & 15;
-            s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
+            s_xd[c][bi] = DF2_TC_LOAD(xd[(size_t) c * nb + st * 16 + bi]);
         }
         __syncthreads();
 
@@ -1194,8 +1200,8 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
             const int bi = warp + s * 4;
             uint32_t a0, a1, a2, a3;
             if constexpr (Q4) {
-                const uint4 r0 = *reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 2048 + g * 256 + bi * 16);
-                const uint4 r1 = *reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 2048 + g * 256 + bi * 16);
+                const uint4 r0 = DF2_TC_LOAD(*reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 2048 + g * 256 + bi * 16));
+                const uint4 r1 = DF2_TC_LOAD(*reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 2048 + g * 256 + bi * 16));
                 const uint32_t w0_lo = (tig < 2) ? r0.x : r0.y;
                 const uint32_t w0_hi = (tig < 2) ? r0.z : r0.w;
                 const uint32_t w1_lo = (tig < 2) ? r1.x : r1.y;
@@ -1213,9 +1219,10 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
                 a1 = *reinterpret_cast<const uint32_t*>(p1 + tig * 4);
                 a3 = *reinterpret_cast<const uint32_t*>(p1 + 16 + tig * 4);
             }
-            const float dw0 = __half2float(base_d0[(size_t) st * 128 + g * 16 + bi]);
-            const float dw1 = __half2float(base_d1[(size_t) st * 128 + g * 16 + bi]);
+            const float dw0 = __half2float(DF2_TC_LOAD(base_d0[(size_t) st * 128 + g * 16 + bi]));
+            const float dw1 = __half2float(DF2_TC_LOAD(base_d1[(size_t) st * 128 + g * 16 + bi]));
             const uint32_t b0 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + tig * 4]) : 0u;
+#undef DF2_TC_LOAD
             const uint32_t b1 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + 16 + tig * 4]) : 0u;
             int32_t d[4] = {0, 0, 0, 0};
             df2_mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
