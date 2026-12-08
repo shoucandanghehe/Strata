@@ -863,12 +863,14 @@ system prompt with a billing header that changes on every request; the server pi
 
 With dynamic KV slots, a chat that includes pictures also saves its latest state before freeing the request's memory.
 Follow-up requests reuse that prefix when the text and pictures still match.
+Dynamic text slots can also restore a longer matching prefix from the SSD cache. The restored KV is copied into
+private blocks in the host pool. A RAM hit still shares completed blocks when available.
 
 | Option | Effect |
 | --- | --- |
 | `--prompt-cache N` | Number of checkpoints (`0` = off, which also disables parking). |
 | `--kv-share-prefix` (opt-in) | With CUDA dynamic slots and the INT8 host KV pool, compatible requests and parked chats share completed 4,096-token blocks. Tails and model state stay private. When an older checkpoint matches and the pool needs room, the engine can keep the matched blocks and move the old branch to the configured SSD cache before serving the request. Shared sessions save their checkpoints and private bytes synchronously. |
-| `--elastic-slot-vram` (opt-in) | With single-GPU CUDA dynamic DFlash2 slots, `--kv-share-prefix` and `--no-prefill-borrow`, reserve fixed GPU addresses for the sparse attention indexes and KV windows. Each admitted request maps the index rows needed for its prompt, output limit and verify window. Idle slots give back their mapped index and KV window after parking or finishing. The host KV pool and weights keep their existing budgets. Two active long requests still need both complete indexes. |
+| `--elastic-slot-vram` (opt-in) | With single-GPU CUDA dynamic DFlash2 slots, `--kv-share-prefix` and `--no-prefill-borrow`, reserve fixed GPU addresses for the sparse attention indexes and KV windows. Each running request maps the index rows needed for its prompt, output limit and verify window. Idle slots give back their mapped index and KV window after parking or finishing. A request can keep its host KV reservation while it waits for an active slot to free GPU memory. |
 | `--prompt-cache-every N`, `--prompt-cache-root N`, `--turn-token ID` | Checkpoint interval, the system-prompt checkpoint (`0` = none) and the turn token. The interval is not a piece-size setting: [what it does](PROMPT_CACHE_TAIL.md#--prompt-cache-every-does-not-set-the-size-of-the-pieces-a-prompt-is-read-in). |
 | `--prompt-cache-spread` (opt-in) | The checkpoint that leaves is the one whose removal leaves the smallest gap, so the kept points thin out geometrically back from the end. An agent that rewrites its history a few thousand tokens back then resumes near the edit instead of at the system prompt. Same RAM. |
 | `"strata_checkpoint": false` (per request) | A one-shot request that no later request continues saves no checkpoints and keeps no session. |

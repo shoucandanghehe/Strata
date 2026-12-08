@@ -129,7 +129,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// return 0 for unsupported geometry or layout. Map before using the resident window or indexed snapshots.
 /// `cells` is the extent actually needed (0 maps the minimum for warmup); mapping never shrinks it.
 /// Serialize residency changes with work on this session and call them outside stream capture.
-bool session_map_qsa(SessionState& s, int64_t cells, std::string& error);
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy = nullptr);
 /// Quiesce GPU work, invalidate the resident routing and release both payloads without moving their addresses.
 /// Only discard idle state after saving its index (if needed); its authoritative host K/V is untouched.
 /// On a failed rollback or partial unmap the session is unusable until a successful unmap and restore/new state.

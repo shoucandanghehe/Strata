@@ -417,6 +417,49 @@ bool each_piece(const QsaState& st, size_t i, size_t total, int64_t cells, int64
     }
     return true;
 }
+
+// A streamed snapshot restores ordinary host bytes into the pinned backing
+// allocation. Only the pooled index lives on the device.
+bool restore_payload(const ConversationKv& image, const QsaState& st, const std::array<size_t, 5>& sizes,
+                     size_t shared_cells, std::string& error) {
+    const std::array<const ConversationBuffer*, 5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const auto dst = pools(st);
+    const bool pooled = st.prefix_pool != nullptr;
+    const bool host_copy = pooled || (park_host_memcpy_on() && st.kv_mode != 0 && st.host.chunk_host == nullptr);
+    std::vector<HostCopySpan> spans;
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) continue;
+        auto* base = static_cast<uint8_t*>(dst[i]);
+        size_t capacity = 0;
+        if (pooled) {
+            const auto alias = reinterpret_cast<uintptr_t>(base);
+            const auto device = reinterpret_cast<uintptr_t>(st.host_device_base);
+            if (!st.host_cpu_base || alias < device || alias - device > st.host_allocation_bytes) {
+                error = "conversation snapshot: missing pool host mapping";
+                return false;
+            }
+            base = st.host_cpu_base + (alias - device);
+            capacity = st.host_allocation_bytes - (alias - device);
+        }
+        const size_t skip = shared_cells ? src[i]->size() / size_t(image.cells) * shared_cells : 0;
+        if (!src[i]->visit(skip, sizes[i] - skip, [&](const uint8_t* p, size_t n, size_t at) {
+                return each_piece(st, i, src[i]->size(), image.cells, image.page_size, at, n,
+                    [&](size_t off, size_t done, size_t len) {
+                        if (!host_copy) return transfer(base + off, p + done, len, error);
+                        if (pooled && (off > capacity || len > capacity - off)) {
+                            error = "conversation snapshot: pool restore outside host allocation";
+                            return false;
+                        }
+                        spans.push_back({base + off, p + done, len});
+                        return true;
+                    });
+            })) return false;
+    }
+    parallel_host_memcpy(spans);
+    return image.pooled.visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+        return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+    });
+}
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -872,30 +915,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0 && st.host.chunk_host == nullptr) {
-        std::vector<HostCopySpan> host_spans;
-        for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
-                    return true;
-                })) return false;
-        }
-        parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
-        return refresh_residency(st, g, upto, error);
-    }
-    for (size_t i = 0; i < src.size(); ++i) {
-        const size_t skip = i < 4 && image.cells ? sizes[i] / size_t(image.cells) * shared_cells : 0;
-        if (!src[i]->visit(skip, sizes[i] - skip, [&](const uint8_t* p, size_t n, size_t at) {
-                return each_piece(st, i, src[i]->size(), image.cells, image.page_size, at, n,
-                                  [&](size_t off, size_t done, size_t len) {
-                    return transfer(static_cast<uint8_t*>(dst[i]) + off, p + done, len, error);
-                });
-            })) return false;
-    }
+    if (!restore_payload(image, st, sizes, shared_cells, error)) return false;
     return refresh_residency(st, g, upto, error);
 }
 
@@ -929,30 +949,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0 && st.host.chunk_host == nullptr) {
-        std::vector<HostCopySpan> host_spans;
-        for (size_t i = 0; i < 4; ++i) {
-            if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
-                    return true;
-                })) return false;
-        }
-        parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
-        return refresh_residency(st, g, upto, error);
-    }
-    for (size_t i = 0; i < src.size(); ++i) {
-        const size_t skip = i < 4 && l.cells ? sizes[i] / size_t(l.cells) * shared_cells : 0;
-        if (!src[i]->visit(skip, sizes[i] - skip, [&](const uint8_t* p, size_t n, size_t at) {
-                return each_piece(st, i, src[i]->size(), image.cells, image.page_size, at, n,
-                                  [&](size_t off, size_t done, size_t len) {
-                    return transfer(static_cast<uint8_t*>(dst[i]) + off, p + done, len, error);
-                });
-            })) return false;
-    }
+    if (!restore_payload(image, st, sizes, shared_cells, error)) return false;
     return refresh_residency(st, g, upto, error);
 }
 

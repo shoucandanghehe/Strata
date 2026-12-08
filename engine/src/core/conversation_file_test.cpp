@@ -299,6 +299,21 @@ int main() {
         size_t b = 0;
         check(!session_file_read((dir / "absent.bin").string(), id, keep, b, error), "missing read fails");
         check(same(keep, original), "failed read does not modify the destination");
+#ifndef _WIN32
+        // Truncate after opening and validating the header, so the large K buffer is only partly filled.
+        const fs::path p = dir / "short-read.bin";
+        fs::copy_file(good, p);
+        SessionReadLimits l;
+        l.admit = [&](uint64_t, std::string&) {
+            fs::resize_file(p, (16u << 20) + 123);
+            return true;
+        };
+        SessionStatus st;
+        b = 123;
+        check(!session_file_read(p.string(), id, keep, b, error, l, &st) && st.error == SessionError::io &&
+              error.find("read error:") != std::string::npos, "short K/V read reports an I/O failure");
+        check(b == 123 && same(keep, original), "short K/V read leaves the destination untouched");
+#endif
     }
     // layer-split images are not written; no file appears
     {

@@ -310,7 +310,8 @@ void session_release(SessionState& s) {
     }
 }
 
-bool session_map_qsa(SessionState& s, int64_t cells, std::string& error) {
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy) {
+    if (vram_busy) *vram_busy = false;
     if (!s.qsa_residency) return true;
     auto& r = *s.qsa_residency;
     if (r.poisoned) {
@@ -335,6 +336,7 @@ bool session_map_qsa(SessionState& s, int64_t cells, std::string& error) {
     size_t free_bytes = 0, total_bytes = 0;
     const cudaError_t budget = cudaMemGetInfo(&free_bytes, &total_bytes);
     if (budget != cudaSuccess || additional_bytes > free_bytes) {
+        if (vram_busy) *vram_busy = budget == cudaSuccess;
         error = budget != cudaSuccess
                     ? std::string("elastic QSA: CUDA memory query: ") + cudaGetErrorString(budget)
                     : "elastic QSA: need " + std::to_string(additional_bytes) +

@@ -15200,6 +15200,58 @@ int main(int argc, char** argv) {
             }
             return n + spill.clear();
         };
+        // A disk hit is loaded only after checking that its full image fits beside the live requests.
+        auto read_spilled = [&](const strata::core::ConversationCache::Match& match,
+                                const strata::core::SessionState& session, const strata::core::QsaState* draft,
+                                strata::core::SavedConversation& image) {
+            if (!spill_id) return false;
+            const auto entry = spill.find(match.serial);
+            if (!entry) return false;
+            const auto t0 = Clock::now();
+            std::string why;
+            strata::core::SessionReadLimits limits;
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+            const auto admit = [&](uint64_t need) {
+                auto mem = strata::core::sample_host_memory();
+                const auto fits = [&] {
+                    return strata::core::conversation_memory_admit(
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                };
+                if (!fits() && pools_budget.idle_bytes() > 0) {
+                    pools_budget.shrink((size_t) -1);
+                    mem = strata::core::sample_host_memory();
+                }
+                if (fits()) return true;
+                why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                      std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                return false;
+            };
+            bool loaded = false;
+            try {
+                limits.max_file_bytes = entry->bytes;
+                if (admit(strata::core::session_read_peak_bytes(entry->bytes)) &&
+                    strata::core::conversation_session_read_limits(limits, session, g, draft,
+                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why))
+                    loaded = spill.take_serial(match.serial, *spill_id, limits, image, why);
+            } catch (const std::bad_alloc&) {
+                why = "not enough RAM to read it";
+            }
+            if (!loaded) {
+                std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier (%s)\n",
+                             entry->live.ids.size(), why.c_str());
+                return false;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                spill_cost.saw_read(entry->bytes, ms);
+            }
+            std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
+                                 "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n",
+                         entry->live.ids.size(), ms, (long long) match.tokens, spill.size(),
+                         (unsigned long long) (spill.bytes() >> 20));
+            return true;
+        };
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
         struct ParkSource {
@@ -17959,6 +18011,7 @@ int main(int argc, char** argv) {
             int64_t next_rd_cut() const { return rd_cuts.empty() ? INT64_MAX : rd_cuts.back(); }
             int64_t reused = 0, prompt_read = 0;   ///< actual restored/committed prompt rows of this logical request
             strata::core::ConversationCache::Match cache_match;
+            strata::core::ConversationCache::Match spill_match;
             std::shared_ptr<const strata::core::SavedConversation> cache_donor;
             bool cache_continuation = false;
 #ifdef STRATA_WITH_LOOP
@@ -18270,32 +18323,51 @@ int main(int argc, char** argv) {
         };
         auto restore_dynamic_prefix = [&](BSlot& sl, strata::core::SessionState& session,
                                           strata::core::Dflash2Drafter& draft) {
+            strata::core::SavedConversation disk;
+            auto match = sl.spill_match;
+            const bool from_disk = match.tokens > 0;
+            const strata::core::SavedConversation* donor;
+            if (from_disk) {
+                if (!read_spilled(match, session, nullptr, disk)) return true;
+                donor = &disk;
+            } else {
 #ifdef STRATA_WITH_LOOP
-            const auto match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, {}, sl.cvec, sl.loop_key);
+                match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, {}, sl.cvec, sl.loop_key);
 #else
-            const auto match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, {}, sl.cvec);
+                match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, {}, sl.cvec);
 #endif
-            if (match.tokens == 0) return true;
-            const auto* donor = kv_pool.sharing() ? sl.cache_donor.get() : conversations.find(match.serial);
+                if (match.tokens == 0) return true;
+                donor = kv_pool.sharing() ? sl.cache_donor.get() : conversations.find(match.serial);
+            }
+            const auto matches = [&](const ConvCheckpoint& c) {
+                return strata::core::conversation_prefix(c, sl.rd, {}) == match.tokens;
+            };
             const ConvCheckpoint* at = &donor->live;
             if (!match.live) {
-                // All checkpoints are validated prefixes of the donor's live state.
-                const auto found = std::find_if(donor->checkpoints.begin(), donor->checkpoints.end(),
-                    [&](const ConvCheckpoint& c) { return strata::core::conversation_prefix(c, sl.rd, {}) == match.tokens; });
-                at = &*found;
+                const auto found = std::find_if(donor->checkpoints.begin(), donor->checkpoints.end(), matches);
+                at = found == donor->checkpoints.end() ? nullptr : &*found;
+            }
+            if (!at || (from_disk && !matches(*at))) {
+                std::fprintf(stderr, "strata batch: request %d skips a snapshot that does not match its index\n", sl.client);
+                return !kv_pool.sharing() || from_disk;
             }
             using Restore = strata::core::ConversationRestore;
+            const auto restore_t0 = Clock::now();
             const Restore result = match.live
                 ? strata::core::conversation_snapshot_restore(*donor, session, g, nullptr, err)
                 : strata::core::conversation_snapshot_restore_prefix(*donor, match.tokens, session, g, nullptr, err);
             if (result == Restore::transfer_failed) return false;
             if (result == Restore::invalid) {
-                if (kv_pool.sharing()) return false;   // the reservation already carries this exact prefix
+                if (kv_pool.sharing() && !from_disk) return false;   // the reservation already carries this exact prefix
                 std::fprintf(stderr, "strata batch: request %d skips a prefix snapshot: %s\n", sl.client, err.c_str());
                 err.clear();
                 return true;
             }
             if (!match.live && !strata::core::conversation_checkpoint_restore(*at, session, g, err)) return false;
+            if (from_disk)
+                std::fprintf(stderr, "strata batch: request %d restored %lld cached prompt tokens from SSD in %.1f ms\n",
+                             sl.client, (long long) match.tokens,
+                             std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count());
             // The target reused the prefix, but the draft starts a new epoch with no old taps.
             // begin_request names the history; only suffix/decode rows written in this epoch are visible.
             if (!draft.begin_request(sl.rd.data(), (int64_t) sl.rd.size(), match.tokens, nullptr)) return false;
@@ -18383,7 +18455,8 @@ int main(int argc, char** argv) {
             return unmap_idle_qsa(session, (int) b);
         };
         auto logical_prefix = [](const LogicalSlot& item) {
-            return !item.image && item.state.cache_donor ? item.state.cache_donor->pool_prefix() : nullptr;
+            return !item.image && item.state.spill_match.tokens == 0 && item.state.cache_donor
+                       ? item.state.cache_donor->pool_prefix() : nullptr;
         };
         auto logical_need = [&](const LogicalSlot& item) {
             const int64_t chunk = kv_pool.chunk_cells();
@@ -18475,9 +18548,10 @@ int main(int argc, char** argv) {
                     if (next == logical_slots.end()) return true;
                     if (o.elastic_slot_vram) {
                         auto& lane = *bslot_ss[0][b];
-                        if (!strata::core::session_map_qsa(lane, next->state.pool_cells, err)) {
-                            // A suspended request can resume once another slot yields its device memory.
-                            if (next->image && batch_on()) { err.clear(); return true; }
+                        bool vram_busy = false;
+                        if (!strata::core::session_map_qsa(lane, next->state.pool_cells, err, &vram_busy)) {
+                            // An admitted request keeps its host reservation while another slot owns the VRAM.
+                            if ((vram_busy || next->image) && batch_on()) { err.clear(); return true; }
                             const auto& sl = next->state;
                             std::fprintf(stderr, "strata batch: request %d could not map its device KV/index: %s\n",
                                          sl.client, err.c_str());
@@ -21783,6 +21857,18 @@ int main(int argc, char** argv) {
                             sl.cache_donor = conversations.lease(sl.cache_match.serial);
                             sl.cache_continuation = sl.cache_donor && !conversations.borrows(sl.cache_match);
                         }
+                        if (spill.enabled() && spill_id) {
+#ifdef STRATA_WITH_LOOP
+                            const auto disk = spill.best(sl.rd, {}, sl.cvec, sl.loop_key);
+#else
+                            const auto disk = spill.best(sl.rd, {}, sl.cvec);
+#endif
+                            const int64_t chunk = kv_pool.chunk_cells();
+                            const int64_t private_cells = (cells + chunk - 1) / chunk * chunk;
+                            if (disk.tokens > sl.cache_match.tokens &&
+                                (!sl.cache_donor || kv_pool.free_cells() >= private_cells))
+                                sl.spill_match = disk;
+                        }
                         if (req_ckpt && n > 1) {
                             int64_t turn = -1, prior = -1, root = -1;
                             if (o.turn_token >= 0) {
@@ -21816,6 +21902,11 @@ int main(int argc, char** argv) {
                         std::printf("ERR KV pool full: this request needs %lld cells; try again when one finishes\n", (long long) logical_need(logical));
                         std::fflush(stdout);
                         continue;
+                    }
+                    // The SSD image restores into private blocks. Drop an unused RAM donor lease before dispatch.
+                    if (logical.state.spill_match.tokens > 0) {
+                        logical.state.cache_donor.reset();
+                        logical.state.cache_continuation = false;
                     }
                     logical_slots.push_back(std::move(logical));
                     std::printf("DONE 0 %lld 0.0 0.0 length 0 0 0 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
@@ -22085,45 +22176,11 @@ int main(int argc, char** argv) {
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id &&
                     (!o.elastic_slot_vram || strata::core::session_map_qsa(ss, (int64_t) sp_entry->live.ids.size(), err))) {
-                    const auto t0 = Clock::now();
-                    const size_t sp_tokens = sp_entry->live.ids.size();
-                    const uint64_t sp_bytes = sp_entry->bytes;
                     strata::core::SavedConversation image;
-                    std::string why;
-                    try {
-                        strata::core::SessionReadLimits limits;
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
-                            w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
-                            return false;
-                        };
-                        if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
-                            from_ssd = true;
-                        else
-                            spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
-                    } catch (const std::bad_alloc&) {
-                        why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
-                    }
-                    if (from_ssd) {
-                        std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                        std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
-                                             "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
-                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
-                                     spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                    if (read_spilled(sp, ss, use_mtp ? &mtp.kv_state() : nullptr, image)) {
+                        from_ssd = true;
                         incoming.emplace(std::move(image));
-                        taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
-                    } else {
-                        std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
-                                             "(%s); the prompt is read again\n", sp_tokens, why.c_str());
+                        taken = sp;
                     }
                 }
                 if (o.elastic_slot_vram && !err.empty()) {

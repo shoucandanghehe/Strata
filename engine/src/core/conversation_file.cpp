@@ -586,18 +586,28 @@ private:
     uint64_t total_ = 0;
 };
 
+// STRATA_PARK_TRACE: measure actual read calls separately from the bounded parse and progress callbacks.
+using ReadClock = std::chrono::steady_clock;
+struct SessionReadTrace {
+    ReadClock::duration io{}, progress{};
+    uint64_t direct_bytes = 0, buffered_bytes = 0;
+};
+
 class FileSource {
 public:
-    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
+    explicit FileSource(RawFile& f, SessionReadTrace* trace) : buf_(aligned_block()), f_(f), trace_(trace) {}
     bool ok() const { return buf_ != nullptr; }
     std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
-    bool read(void* p, size_t n) {
+    bool read(void* p, size_t n, SessionHasher* hash = nullptr) {
         uint8_t* d = static_cast<uint8_t*>(p);
         while (n) {
             if (at_ == have_ && !fill()) return false;
             const size_t c = std::min(n, have_ - at_);
-            std::memcpy(d, buf_.get() + at_, c);
+            const uint8_t* s = buf_.get() + at_;
+            std::memcpy(d, s, c);
+            // Hash the just-copied bytes while the staging span is still hot.
+            if (hash) hash->update(s, c);
             at_ += c; d += c; n -= c;
         }
         return true;
@@ -608,7 +618,12 @@ private:
     bool fill() {
         at_ = have_ = 0;
         while (have_ < kBlock) {
+            const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
             const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
+            if (trace_) {
+                trace_->io += ReadClock::now() - start;
+                if (r > 0) (f_.direct() ? trace_->direct_bytes : trace_->buffered_bytes) += (uint64_t) r;
+            }
             if (r < 0) return false;
             if (r == 0) break;
             have_ += (size_t) r;
@@ -616,11 +631,16 @@ private:
         }
         const uint64_t before = total_;
         total_ += have_;
-        if (progress && total_ > before) (*progress)(total_, expected);
+        if (progress && total_ > before) {
+            const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
+            (*progress)(total_, expected);
+            if (trace_) trace_->progress += ReadClock::now() - start;
+        }
         return have_ > 0;
     }
     Aligned buf_;
     RawFile& f_;
+    SessionReadTrace* trace_;
     size_t at_ = 0, have_ = 0;
     uint64_t total_ = 0;
 };
@@ -728,8 +748,7 @@ struct In {
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
-        if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
-        hash.update(p, c);
+        if (!f->read(p, c, &hash)) { kind = f->kind(); return fail("read error: " + f->error()); }
         left -= c;
         return true;
     }
@@ -755,7 +774,8 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
-        b.resize((size_t) n);
+        // Every byte is overwritten before hashing; a short read discards the unpublished image.
+        b.resize_for_overwrite((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
@@ -1248,6 +1268,9 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 namespace {
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    const bool tracing = std::getenv("STRATA_PARK_TRACE") != nullptr;
+    const auto start = tracing ? ReadClock::now() : ReadClock::time_point{};
+    SessionReadTrace trace;
     error.clear();
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
@@ -1265,7 +1288,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw);
+    FileSource f(raw, tracing ? &trace : nullptr);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
@@ -1288,6 +1311,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 std::to_string(kHeader + payload + kTrailer) + ")";
         return false;
     }
+    const auto admit_start = tracing ? ReadClock::now() : ReadClock::time_point{};
     if (limits.admit) {
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
@@ -1296,6 +1320,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
             return false;
         }
     }
+    const auto decode_start = tracing ? ReadClock::now() : ReadClock::time_point{};
+    const auto outside_decode = trace.io + trace.progress;
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
     if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
@@ -1306,6 +1332,16 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&ph, t, 8);
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    if (tracing) {
+        const auto end = ReadClock::now();
+        const auto ms = [](ReadClock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        const auto decode = end - decode_start - (trace.io + trace.progress - outside_decode);
+        std::fprintf(stderr, "strata parktrace: session read bytes=%llu direct_bytes=%llu buffered_bytes=%llu "
+                             "file_ms=%.3f raw_io_ms=%.3f decode_ms=%.3f admit_ms=%.3f progress_ms=%.3f\n",
+                     (unsigned long long) size, (unsigned long long) trace.direct_bytes,
+                     (unsigned long long) trace.buffered_bytes, ms(end - start), ms(trace.io), ms(decode),
+                     ms(decode_start - admit_start), ms(trace.progress));
+    }
     image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;
