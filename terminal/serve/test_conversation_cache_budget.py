@@ -66,6 +66,11 @@ class EngineArgsBudget(unittest.TestCase):
         cfg = {"args": [*self.cfg["args"]], "user_args": ["--conversation-cache-mib", "0"]}
         self.assertEqual(flag_value(self.args(cfg)), "0")
 
+    def test_combined_budget_is_forwarded_without_a_second_budget(self):
+        cfg = {"args": [*self.cfg["args"], "--kv-pool-tokens", "16384", "--host-cache-mib", "12288"]}
+        out = self.args(cfg)
+        self.assertEqual(out, [*cfg["args"], "--conversation-cache-min-tokens", "1024"])
+
     def test_the_min_tokens_default_is_not_pulled_in_by_it(self):
         # #6463 adds --conversation-cache-min-tokens when the person's args carry a cache size; the size added here must not
         out = self.args()

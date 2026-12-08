@@ -10,17 +10,21 @@
 //   3 branch     : A fed to P + 700, a request branches at P - 300 with other tokens, then A's old branch resumes at P -> stash copy (shared chunks, copy on write)
 //   4 off        : STRATA_DF2_RING_LOG=0 (env set before the run): the same rewind finds the window blank (the old behaviour), reported not asserted
 //   5 evicted    : a stash too small to keep A: the resume is cold (missing rows reported, *cold set)
+//   6 runtime    : move committed state and wrapped deferred taps to a clone with an existing draft graph
 // Exit 0 when every assertion holds.
 #include "strata/core/dflash2.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using strata::core::Dflash2Drafter;
@@ -93,6 +97,112 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     }
     return bad;
 }
+
+bool runtime_image_test(const char* pack, int device, float* dev, std::string& err) {
+    constexpr int head_rows = 32;
+    constexpr int64_t first = Dflash2Drafter::kRing2048 - 2;
+    constexpr int64_t next = first + 4;  // the held taps run wraps at kRing2048
+    std::vector<uint8_t> head;
+    std::vector<float> taps;
+    std::unique_ptr<void, decltype(&cudaFree)> head_owner(nullptr, cudaFree);
+    Dflash2Drafter src, dst;
+    if (!src.load(pack, device, err)) return false;
+    const int hidden = src.n_embd(), kTap = src.n_taps() * hidden;
+    head.resize((size_t) head_rows * (hidden / 32) * 34);
+    for (size_t i = 0; i < head.size(); i += 34) {
+        head[i + 1] = 0x20; // a finite nonzero f16 Q8_0 scale
+        for (size_t j = 2; j < 34; ++j) head[i + j] = (uint8_t) ((i + j * 13 + i / 34) % 127);
+    }
+    void* head_dev = nullptr;
+    if (cudaMalloc(&head_dev, head.size()) != cudaSuccess) { err = "runtime fixture head allocation"; return false; }
+    head_owner.reset(head_dev);
+    const auto embed = [dev, hidden](const int32_t*, int n, float* out, cudaStream_t cs) {
+        for (int i = 0; i < n; ++i)
+            cudaMemcpyAsync(out + (size_t) i * hidden, dev, (size_t) hidden * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+    };
+    if (cudaMemcpyAsync(head_dev, head.data(), head.size(), cudaMemcpyHostToDevice, src.stream()) != cudaSuccess) {
+        err = "runtime fixture head upload";
+        return false;
+    }
+    if (!src.bind_raw(embed, head_dev, 8, head_rows, {}, err) ||
+        !dst.clone_alloc(src, err) || !dst.clone_bind(src, err)) return false;
+    src.reset();
+    dst.reset();
+    dst.reset();  // a different epoch and a different draft window before restore
+    taps.resize((next - first + 1) * kTap);
+    for (int64_t p = first; p <= next; ++p)
+        for (int i = 0; i < kTap; ++i)
+            taps[(size_t) (p - first) * kTap + i] = tap_value(1, p, i);
+    const auto row = [&](int64_t pos) { return taps.data() + (size_t) (pos - first) * kTap; };
+    if (cudaMemcpyAsync(dev, row(first), kTap * sizeof(float), cudaMemcpyHostToDevice, src.stream()) != cudaSuccess) {
+        err = "runtime fixture initial taps upload";
+        return false;
+    }
+    const auto ids = ids_of(1, first + 2047);
+    src.note_rows(ids.data(), next, 0);
+    if (!src.context_async(dev, 1, first, err)) return false;
+    for (int64_t p = first + 1; p < next; ++p) {
+        float* pending = src.defer_rows(p, 1, err);
+        if (pending == nullptr) return false;
+        std::memcpy(pending, row(p), kTap * sizeof(float));
+    }
+    Dflash2Drafter::RuntimeImage image;
+    if (!src.save_runtime(image, err)) return false;   // context_async must be waited and logged here
+    std::vector<float> before, actual;
+    std::vector<int64_t> before_tags, actual_tags;
+    if (!src.debug_ring(before, before_tags, err)) return false;
+
+    const auto upload = [&](Dflash2Drafter& d, int64_t pos) {
+        if (cudaMemcpyAsync(d.landing(), row(pos), kTap * sizeof(float), cudaMemcpyHostToDevice, d.stream()) == cudaSuccess) return true;
+        err = "runtime fixture draft taps upload";
+        return false;
+    };
+    int32_t expected_tokens[Dflash2Drafter::kDrafts], tokens[Dflash2Drafter::kDrafts];
+    float expected_probs[Dflash2Drafter::kDrafts], probs[Dflash2Drafter::kDrafts];
+    const auto continue_draft = [&](Dflash2Drafter& d, int32_t* tok, float* prob) {
+        d.note_rows(ids.data() + next, 1, next);
+        return d.catch_up(next, err) && upload(d, next) && d.draft(d.landing(), 1, next, 7, tok, prob, err);
+    };
+    if (!continue_draft(src, expected_tokens, expected_probs)) return false;
+    std::vector<float> expected_rows, rows;
+    if (!src.debug_rows(expected_rows, err)) return false;
+    // Change the saved lineage's logged row on the still-live source, forcing log COW.
+    if (!src.context(src.landing(), 1, first, err)) return false;
+
+    if (!upload(dst, next) || !dst.draft_launch(dst.landing(), 1, 0, 9, err)) return false;
+    Dflash2Drafter::RuntimeImage parked(std::move(image));
+    check(!image, "moving a runtime image empties its old owner");
+    check(!dst.restore_runtime(parked, err) && parked, "restore during a launched draft fails without consuming the image");
+    err.clear();
+    if (!dst.draft_finish(tokens, probs, err) || !dst.restore_runtime(parked, err)) return false;
+    check(!parked, "successful restore consumes the image");
+    check(dst.ring_hi() == first + 1, "restore keeps the saved ring high-water mark");
+    if (!dst.debug_ring(actual, actual_tags, err)) return false;
+    check(actual_tags == before_tags && std::memcmp(actual.data(), before.data(), before.size() * sizeof(float)) == 0,
+          "restore preserves every K/V ring cell and every device tag");
+    bool deferred_equal = dst.deferred_count() == next - first - 1 && dst.deferred_hi() == next;
+    for (int64_t p = first + 1; deferred_equal && p < next; ++p)
+        deferred_equal = std::memcmp(dst.deferred_row(p), row(p), kTap * sizeof(float)) == 0;
+    check(deferred_equal, "restore preserves deferred taps across the host ring wrap");
+
+    if (!continue_draft(dst, tokens, probs) || !dst.debug_rows(rows, err)) return false;
+    check(std::memcmp(tokens, expected_tokens, sizeof(tokens)) == 0 &&
+          std::memcmp(probs, expected_probs, sizeof(probs)) == 0 &&
+          std::memcmp(rows.data(), expected_rows.data(), rows.size() * sizeof(float)) == 0,
+          "first draft after restore matches the uninterrupted source's tokens, probabilities and block rows");
+    if (dst.ring_log_on()) {
+        bool cold = true;
+        dst.begin_request(ids.data(), (int64_t) ids.size(), next + 1, &cold);
+        check(!cold && dst.last_rebuilt == 0, "restored history and host tags recognize the live window without a rebuild");
+        // Overwrite the original slot, then rewind. Only the saved activation log can rebuild this row.
+        if (!dst.context(dst.landing(), 1, first + Dflash2Drafter::kRing, err)) return false;
+        dst.begin_request(ids.data(), (int64_t) ids.size(), next + 1, &cold);
+        if (!dst.debug_ring(actual, actual_tags, err)) return false;
+        check(!cold && dst.last_rebuilt == 1 && actual_tags[(size_t) first] == before_tags[(size_t) first] &&
+              slot_equal(dst, actual, before, (int) first), "the saved COW log rebuilds the overwritten slot with its original bytes");
+    }
+    return true;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -103,12 +213,17 @@ int main(int argc, char** argv) {
     std::string err;
     const int64_t P = 4227, N = 4232;   // the resumed prefix and the prompt (the agent prompt's numbers)
     float* dev = nullptr;
+    std::unique_ptr<float, decltype(&cudaFree)> dev_owner(nullptr, cudaFree);
     std::printf("dflash2_ring_test%s\n", log_off_run ? " (STRATA_DF2_RING_LOG=0)" : "");
 
     auto fresh = [&](Dflash2Drafter& d) -> bool {
         if (!d.load(argv[1], device, err)) { std::printf("load: %s\n", err.c_str()); return false; }
-        if (dev == nullptr && cudaMalloc((void**) &dev, (size_t) 256 * (size_t) d.n_taps() * (size_t) d.n_embd() * 4) != cudaSuccess) {
-            std::printf("cudaMalloc dev failed\n"); return false;
+        if (dev == nullptr) {
+            if (cudaMalloc((void**) &dev, (size_t) 256 * d.n_taps() * d.n_embd() * sizeof(float)) != cudaSuccess) {
+                std::fprintf(stderr, "tap fixture allocation failed\n");
+                return false;
+            }
+            dev_owner.reset(dev);
         }
         return true;
     };
@@ -138,6 +253,8 @@ int main(int argc, char** argv) {
         // the ring must go on working: feed the prompt's remaining rows and a decode row, no stray tags
         if (!feed(d, dev, 1, P, N, err)) return 2;
     }
+    std::printf("6 runtime image (same-pack clone)\n");
+    if (!runtime_image_test(argv[1], device, dev, err)) { std::fprintf(stderr, "runtime image: %s\n", err.c_str()); return 2; }
     if (log_off_run) {
         std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
         return g_fail == 0 ? 0 : 1;

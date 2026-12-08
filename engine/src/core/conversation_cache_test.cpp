@@ -36,6 +36,72 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
     return s;
 }
 
+void leased_entry_lifetime() {
+    auto donor = image({10, 20, 30});
+    donor.live.imgs = {{1, 1234}};
+    const auto expected_ids = donor.live.ids;
+    const auto expected_images = donor.live.imgs;
+    const auto expected_gdn = donor.live.gdn;
+    auto other = image({90, 91});
+    const size_t donor_bytes = donor.bytes(), other_bytes = other.bytes();
+    const size_t budget = donor_bytes + other_bytes;
+    ConversationCache cache(budget, 2);
+    check(cache.put(std::move(donor)) && cache.put(std::move(other)), "park donor and evictable neighbor");
+    const uint64_t serial = cache.best(std::vector<int32_t>{10, 20, 30, 31}, expected_images, true).serial;
+    auto lease = cache.lease(serial);
+    auto second = cache.lease(serial);
+    check(serial && lease && second.get() == lease.get(), "requests lease the same immutable donor");
+    check(cache.drop_superseded({10, 20, 30, 31}, expected_images, {}, true) == 0 &&
+          cache.take(cache.index_of(serial)).live.ids.empty(), "a leased donor cannot be superseded or taken");
+    check(cache.oldest_evictable_bytes() == other_bytes && cache.evictable_bytes() == other_bytes &&
+          !cache.make_room(other_bytes + 1) && cache.size() == 2 && cache.evictions() == 0,
+          "make_room refuses without evicting the neighbor when only the leased donor would make room");
+    check(cache.evict_oldest() && !cache.evict_oldest() && cache.index_of(serial) == 0 &&
+          cache.find(serial) == lease.get() && lease->live.ids == expected_ids &&
+          lease->live.imgs == expected_images && lease->live.gdn == expected_gdn,
+          "oldest eviction skips the donor and keeps its metadata and checkpoint state stable");
+    lease.reset();
+    check(!cache.evict_oldest(), "the donor is protected until the final lease leaves");
+    second.reset();
+    const auto taken = cache.take(cache.index_of(serial));
+    check(taken.live.ids == expected_ids && taken.live.imgs == expected_images && taken.live.gdn == expected_gdn &&
+          !cache.lease(serial) && cache.size() == 0 && cache.bytes() == 0,
+          "an unleased donor can still be taken with its full payload");
+}
+
+void replace_existing_entry() {
+    auto old = image({1, 2, 3});
+    auto other = image({99});
+    auto replacement = image({1, 2, 3, 4});
+    const size_t budget = replacement.bytes() + other.bytes();
+    ConversationCache cache(budget, 2);
+    check(cache.put(std::move(old)) && cache.put(std::move(other)), "fill both slots before replacing");
+    const auto serial = cache.best(std::vector<int32_t>{1, 2, 3, 5}, {}, true).serial;
+    const auto neighbor = cache.best(std::vector<int32_t>{99, 100}, {}, true).serial;
+    const size_t before = cache.bytes();
+    auto lease = cache.lease(serial);
+    check(!cache.replace(serial, std::move(replacement)), "cannot replace a donor another request is leasing");
+    lease.reset();
+    check(!cache.replace(serial, std::move(replacement), 1), "replacement one byte over budget refuses");
+    fail_after = 0;
+    bool threw = false;
+    try { (void) cache.replace(serial, std::move(replacement)); }
+    catch (const std::bad_alloc&) { threw = true; }
+    fail_after = -1;
+    check(threw && cache.size() == 2 && cache.bytes() == before && cache.evictions() == 0 &&
+          cache.find(serial)->live.ids == std::vector<int32_t>({1, 2, 3}) &&
+          replacement.live.ids == std::vector<int32_t>({1, 2, 3, 4}),
+          "failed replacement keeps the complete old and new images");
+    check(cache.replace(serial, std::move(replacement)) && cache.bytes() == budget && cache.size() == 2 &&
+          cache.index_of(serial) == 0 && cache.index_of(neighbor) == 1 &&
+          cache.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, true).tokens == 4,
+          "a fitting image replaces the donor in the same full slot without disturbing neighbors");
+    auto restored = cache.lease(serial);
+    check(cache.clear() == 2 && !cache.lease(serial) &&
+          restored->live.ids == std::vector<int32_t>({1, 2, 3, 4}),
+          "clear invalidates the cache without dangling an outstanding lease");
+}
+
 struct ThrowingPool : SegmentPoolBudget {
     size_t idle = 0, reclaims = 0, expected_size = 0;
     uint64_t old_serial = 0, new_serial = 0;
@@ -120,7 +186,7 @@ void publication_allocation_failures() {
     size_t seed_count = 0, serial_allocations = 0;
     {
         std::deque<uint64_t> serials;
-        std::deque<SavedConversation> entries;
+        std::deque<std::shared_ptr<SavedConversation>> entries;
         for (size_t n = 0; n < 4096; ++n) {
             allocation_count = 0; count_allocations = true;
             serials.push_back(n);
@@ -159,7 +225,7 @@ void publication_allocation_failures() {
         replacement.checkpoints.push_back(checkpoint);
         const size_t replacement_bytes = replacement.bytes();
         bool threw = false;
-        fail_after = failed_queue == 0 ? 0 : static_cast<long>(serial_allocations);
+        fail_after = failed_queue == 0 ? 0 : static_cast<long>(serial_allocations + 1); // after the shared node
         try { (void) cache.put_exchanged(std::move(replacement)); }
         catch (const std::bad_alloc&) { threw = true; }
         fail_after = -1;
@@ -241,6 +307,8 @@ void publication_allocation_failures() {
 int main() {
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
+    leased_entry_lifetime();
+    replace_existing_entry();
     {
         ConversationCache cache(1u << 20, 2);
         const std::vector<int32_t> live = {1, 2, 3, 4, 9};

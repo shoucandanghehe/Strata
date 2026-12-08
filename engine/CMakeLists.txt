@@ -190,6 +190,13 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 # 0.992 of ggml's over 18 interleaved pairs.  -DSTRATA_OWN_CPU_QUANT=OFF builds the ggml-cpu pool.
 option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quant) instead of ggml-cpu's type traits" ON)
 
+if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
+  enable_testing()
+  add_executable(kv_chunks_test tests/core/kv_chunks_test.cpp src/core/kv_chunks.cpp)
+  target_include_directories(kv_chunks_test PRIVATE include)
+  add_test(NAME kv_chunks_test COMMAND kv_chunks_test)
+endif()
+
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)

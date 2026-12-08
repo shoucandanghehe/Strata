@@ -185,6 +185,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     ModelBusy,
     PAGE_CSP,
     PARALLEL_MAX,
+    PoolFull,
     QueueCancelled,
     QueueWaitExpired,
     SPLIT_MAX_LANES,
@@ -213,6 +214,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     engine_arch_note,
     engine_binary,
     engine_crashed,
+    engine_error,
     engine_exit_words,
     engine_has_text,
     engine_silence_s,
@@ -1122,6 +1124,7 @@ class StrataEngine:
         groups_run = int(self.info.get("batch_groups") or groups)
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
+        self.pool = None                                # the engine's last POOL line (--kv-pool-tokens)
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
@@ -1204,6 +1207,20 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if line.startswith("POOL "):                # --kv-pool-tokens: the shared KV pool's use, for /metrics
+                if self.proc is not proc:
+                    continue
+                f = line.split()
+                try:
+                    self.pool = {"cells": int(f[1]), "free": int(f[2]), "main": int(f[3]),
+                                 "slots": [int(x) for x in f[4].split(",")] if f[4] != "-" else []}
+                    if len(f) > 5:
+                        self.pool["detached"] = int(f[5])
+                except (IndexError, ValueError):
+                    pass
+                continue
+            if line.startswith(("BPARK ", "BREBIND ", "BPAUSE ", "BRESUME ")):
+                continue                        # the execution lane changed; the token stream still belongs to the same slot
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -1847,7 +1864,7 @@ class StrataEngine:
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
-                raise ValueError(line[4:].strip())
+                raise engine_error(line[4:].strip())
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
                 return
@@ -1911,6 +1928,8 @@ class StrataEngine:
                     if colon and offered.isdigit() and accepted.isdigit():
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+                elif eq and key in ("reused", "prompt_read") and value.isdigit():
+                    self.last[key] = int(value)
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
@@ -2319,6 +2338,10 @@ class StrataEngine:
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
         want_lp = top_logprobs(sampling or {}) is not None
+        dynamic = bool((getattr(self, "info", None) or {}).get("dynamic_kv_slots"))
+        exclusive = dynamic and (bool(embeddings) or want_lp)
+        slot_prefix_cache = dynamic and not exclusive and bool(self.info.get("dynamic_prefix_cache"))
+        priority = " priority=1" if dynamic and (sampling or {}).get("strata_priority") == "high" else ""
         if want_lp:
             cancel._strata_lp_lines = LPLines(cancel)
         out: list[int] = []
@@ -2343,7 +2366,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not dynamic) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2370,8 +2393,21 @@ class StrataEngine:
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
-                if getattr(self, "inkling_engine", False) and self.batch > 1:
+                    busy = any(self.slot_busy)
+                    alone = not busy and self.waiting == 0
+                if exclusive and busy:
+                    self.ctl.release()
+                    holding = False
+                    with self.slot_cv:
+                        if any(self.slot_busy) and not cancel.is_set():
+                            self.slot_cv.wait(timeout=0.25)
+                    if cancel.is_set():
+                        return
+                    yield None
+                    continue
+                if dynamic:
+                    solo = exclusive
+                elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
@@ -2405,11 +2441,11 @@ class StrataEngine:
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return not dynamic and self.waiting > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (not dynamic and reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
@@ -2446,7 +2482,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.batch_eos_ids):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold", "pool") or (out and out[-1] in self.batch_eos_ids):
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2468,6 +2504,17 @@ class StrataEngine:
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
+                                if dynamic and slot is None:
+                                    slot = self.batch
+                                    self.slot_q.append(queue.Queue())
+                                    self.slot_busy.append(False)
+                                    self.slot_order.append(slot)
+                                    self.slot_group.append(0)
+                                    self.slot_held.append([])
+                                    self.slot_prompt.append([])
+                                    self.slot_used.append(0.0)
+                                    self.slot_live.append(None)
+                                    self.batch += 1
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2527,7 +2574,7 @@ class StrataEngine:
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
-                            else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
+                            else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}{priority}")
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": began, "first_token": None}
@@ -2536,7 +2583,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings:
+                    if COALESCE_PREFILL > 1 and not embeddings and not dynamic:
                         self._coalesce(cancel, prompt)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
@@ -2556,7 +2603,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                        if (not dynamic and not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
@@ -2614,6 +2661,9 @@ class StrataEngine:
                 holding = False
                 if not cont:
                     return
+                if slot_prefix_cache and isinstance(self.last, dict):
+                    # The admission did not read a prompt. Its logical slot reports the actual work in BDONE.
+                    self.last = {**self.last, "reused": None, "prompt_read": None}
                 # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                 adm_tok = len(out) > adm_from
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
@@ -2647,7 +2697,7 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
+                        if not dynamic and not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
                             going_solo = True
@@ -2657,7 +2707,7 @@ class StrataEngine:
                         self._apply_bdone(f)
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if not dynamic and len(out) > gen0 else []
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3043,7 +3093,7 @@ class StrataEngine:
                     done = True
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
-                    raise ValueError(line[4:].strip())
+                    raise engine_error(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
@@ -4139,14 +4189,15 @@ CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
 
 
 def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) -> list[str]:
-    """#6463: when the RAM conversation cache is enabled (`--conversation-cache-mib N`, N > 0) and the user did not set
+    """#6463: when a RAM cache budget is set and the user did not set
     `--conversation-cache-min-tokens` (including explicit `0` to park everything), default to 1024 tokens so tiny
     80-190 token side requests (Claude Code titles/summaries/classifications) do not evict a main agent's large parked
     conversation. Only passed when the engine binary supports the flag."""
-    if "--conversation-cache-min-tokens" in args or "--conversation-cache-mib" not in args:
+    budget = "--host-cache-mib" if "--host-cache-mib" in args else "--conversation-cache-mib"
+    if "--conversation-cache-min-tokens" in args or budget not in args:
         return args
     try:
-        idx = args.index("--conversation-cache-mib")
+        idx = args.index(budget)
         if idx + 1 >= len(args) or int(args[idx + 1]) <= 0:
             return args
     except (ValueError, IndexError):
@@ -5792,10 +5843,13 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
-                "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
+                "reused": int(getattr(self.engine, "reused", 0) or 0)
+                if s.get("busy") and not (getattr(self.engine, "info", None) or {}).get("dynamic_prefix_cache") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
+        if getattr(self.engine, "pool", None):         # --kv-pool-tokens: cells in all, free, held by each session
+            live["kv_pool"] = self.engine.pool
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -6569,8 +6623,10 @@ class Service:
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
+        reused_tokens = 0
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        truncated = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -6860,6 +6916,9 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if len(segments) > segments_before and segments[-1].get("finish") == "pool":
+                            finish = "length"
+                            break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -7063,6 +7122,8 @@ class Service:
                         if st.get("busy") and not timed_out:
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
+                            # the engine's KV pool (--kv-pool-tokens) was full: ended short of what was asked
+                            truncated = last.get("finish") == "pool"
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
                             hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
@@ -7117,6 +7178,10 @@ class Service:
                                 if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                                     timings = request_timings(seen, n, last)
                                     self.last_timings = dict(timings, at=int(time.time())) if timings else None
+                                # For dynamic slots only the request's completion frame accounts for restored tokens.
+                                reused_tokens = (int(last.get("reused") or 0)
+                                                 if (getattr(self.engine, "info", None) or {}).get("dynamic_prefix_cache")
+                                                 else (timings or {}).get("cache_n", 0))
                             self.last_request_at = time.time()
                             now = time.time()
                             el = now - st.get("started", now)
@@ -7224,9 +7289,9 @@ class Service:
             prompt_total = image_prompt_tokens
         else:
             prompt_total = None
-        done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
+        done = {"finish": finish, "completion_tokens": n, "reused": reused_tokens,
                 "timings": timings, "reasoning_tokens": thinking_n,
-                "reasoning_recoveries": recovery_count}
+                "reasoning_recoveries": recovery_count, "truncated": truncated}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -7493,6 +7558,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
             if x.get("unread_tool_markup"):
                 last["strata_unread_tool_markup"] = x["unread_tool_markup"]
+            if x.get("truncated"):
+                last["truncated"] = True
             yield last
     if not answered_done and not cancel.is_set():
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
@@ -8514,6 +8581,13 @@ def make_handler(svc: Service):
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
+            except PoolFull as e:                            # retryable: the lanes hold the KV pool for now
+                retry = {"Retry-After": str(e.retry_after)}
+                if path == "/v1/responses":
+                    self._json(503, responses_error_body(str(e), "server_error", code="kv_pool_full"), retry)
+                else:
+                    self._json(503, {"error": {"type": "server_error", "code": "kv_pool_full", "message": str(e)}},
+                               retry)
             except ValueError as e:
                 print(f"[strata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
@@ -8968,6 +9042,8 @@ def make_handler(svc: Service):
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
             except StructuredOutputError as e:
                 self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+            except PoolFull as e:
+                self._chat_failed(str(e), code="kv_pool_full", retry_after=e.retry_after)
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 self._chat_failed(str(e))   # headers are sent, so no 400 now
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
@@ -8983,11 +9059,13 @@ def make_handler(svc: Service):
             print("[strata] error in a started stream:\n" + traceback.format_exc(), flush=True)
             return "the server failed while answering; the server's log has the details"
 
-        def _chat_failed(self, message, kind="server_error", code=None):
+        def _chat_failed(self, message, kind="server_error", code=None, retry_after=None):
             """A chat stream that cannot finish: the error object, then [DONE] (#5633).  No chunk with a made-up
             finish_reason: "error" is outside OpenAI's list and strict clients reject the chunk; the OpenAI SDKs raise
             on the error object itself, and the web app reads it."""
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
+            if retry_after is not None:
+                error["retry_after"] = retry_after
             self._note(error=error)
             try:
                 self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
@@ -9081,6 +9159,8 @@ def make_handler(svc: Service):
                                                                 code="server_error"))
                 except EngineNonFinite as e:                 # #879, twice: not the request's fault
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                except PoolFull:
+                    raise
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                 return self._json(200, result)
@@ -9282,6 +9362,8 @@ def make_handler(svc: Service):
                                                    "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except PoolFull as e:
+                self._anthropic_failed(str(e), "overloaded_error")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])

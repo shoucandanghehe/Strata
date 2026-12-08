@@ -9210,6 +9210,48 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DYNAMIC_KV_SLOTS",
+   "backends": ["cuda"],
+   "reads": [
+    {"file": "engine/src/program/generate.cpp", "line": 17243, "backend": "cuda-hip", "fn": "getenv"}
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": ["docs/BATCHING.md:233"],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DYNAMIC_PREFIX_CACHE",
+   "backends": ["cuda"],
+   "reads": [
+    {"file": "engine/src/program/generate.cpp", "line": 17246, "backend": "cuda", "fn": "getenv"}
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": ["docs/BATCHING.md:238"],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EARLY_REMOTE_CONTEXTS",
    "backends": [
     "cuda-hip",
@@ -68382,6 +68424,27 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[reviewed] Tile 2 measured slower (3.00 vs 2.82 ms); tile selector, no ship verdict on the switch. [src/kernels/cuda/qsa_select.cu:2299]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SLOT_CHUNK_PREFILL",
+   "backends": ["cuda"],
+   "reads": [
+    {"file": "engine/src/program/generate.cpp", "line": 17265, "backend": "cuda", "fn": "getenv"}
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": ["docs/BATCHING.md:245"],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },

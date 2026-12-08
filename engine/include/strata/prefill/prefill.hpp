@@ -254,6 +254,11 @@ public:
     bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
+    /// Read at most `chunk()` rows into a bound single-GPU slot with the same layout as the main session.
+    /// Reuses the prompt workspace and prepared tap staging while the other slots are idle.
+    bool run_slot_chunk(core::SessionState& session, const int64_t* tokens, int64_t n, int64_t pos0,
+                        bool block_input, const decltype(on_taps)& taps, std::string& err);
+
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
@@ -394,7 +399,12 @@ private:
     bool ring_room_active_ = false;                  ///< the room is this prompt's (survives `reset` with it)
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    struct SlotChunk {
+        core::SessionState& session;
+        bool block_input;
+        const decltype(on_taps)& taps;
+    };
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot = nullptr);
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;

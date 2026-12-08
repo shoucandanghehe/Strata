@@ -23,6 +23,10 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
+// Retain only the requested extent of a validated layer. Full chunks stay aliased;
+// the boundary page and index rows are copied before the source can be released.
+bool conversation_kv_slice(ConversationKv& out, const ConversationKv& source, const QsaState& state,
+                           const ModelGeometry& g, int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
 // conversation_kv_save(from) + conversation_kv_restore(to) without a host image, for two states of the same layout.
@@ -135,6 +139,8 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 // the uniquely owned reusable buffers, including on failure.
 // Caller admits the estimate before invoking capture. Allocation failures propagate
 // to the RAM policy; the active session is never modified by capture.
+// With host KV prefix sharing, all private payload and checkpoint copies
+// complete synchronously so the image can safely replace an older snapshot.
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
                                 const SessionState& session, const ModelGeometry& g,
                                 const QsaState& draft, std::string& error,
@@ -232,8 +238,16 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
                                 std::vector<ConversationCheckpoint>* storage = nullptr,
                                 std::vector<ConversationCheckpoint>* moved = nullptr);
+// Capture the K/V prefix still in `session` and use its exact earlier running state, not the current one.
+bool conversation_snapshot_save_at(SavedConversation& image, const ConversationView& view, const SessionState& session,
+                                   const ModelGeometry& g, const ConversationCheckpoint& retained_live, std::string& error,
+                                   std::vector<ConversationCheckpoint>* storage = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
+// Take an independent, shorter image at a checkpoint of an already validated snapshot.
+bool conversation_snapshot_slice(SavedConversation& out, const SavedConversation& source, int64_t upto,
+                                 const SessionState& session, const ModelGeometry& g, const QsaState* draft,
+                                 std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,

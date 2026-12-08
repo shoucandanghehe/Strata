@@ -31,7 +31,7 @@ void validate(const QsaShapes& s, const char* what) {
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
 #if defined(__HIPCC__)
-// Keep the existing HIP kernel unchanged (including STRATA_KV_FP8); grouped appends are CUDA-only.
+// Keep HIP's append kernel separate (including STRATA_KV_FP8); grouped appends are CUDA-only.
 template <bool MULTI = false>
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
@@ -64,7 +64,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         q = __float2int_rn(x / sf);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
+    // KV streaming: the host copy always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
@@ -72,7 +72,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        const long long row = (host.block(pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
     }
@@ -104,7 +104,7 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
         q = __float2int_rn(x / sf);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
+    // KV streaming: the host copy always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
@@ -112,7 +112,7 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        const long long row = (host.block(pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
     }

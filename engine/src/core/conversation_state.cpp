@@ -65,6 +65,12 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
 
+bool uses_shared_kv(const SessionState& ss) {
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (owned(ss, j).prefix_pool) return true;
+    return false;
+}
+
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
     int64_t previous = -1;
     for (const auto& image : images) {
@@ -338,7 +344,9 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
-    if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
+    // A shared park may replace an existing image. Its checkpoints must
+    // finish their transfers with error reporting, not just queue them.
+    if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20) && !uses_shared_kv(ss)) {
         CkptAsync& a = ckpt_async();
         // #6075: one owner from here to the launch.  The staging buffer, its pinned twin, the stream and the VRAM slots
         // are one set for the process, and a layer split saves its stages' parts on several threads: a save that resized
@@ -584,12 +592,13 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& copy_ms);
 long conversation_kv_save_trace_faults();   // (E1) minor faults of the K/V buffer resizes of this park's saves
 
-bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
+static bool snapshot_save(SavedConversation& image, const ConversationView& view,
                                 const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse, size_t* reused_bytes,
                                 std::vector<ConversationCheckpoint>* storage,
-                                std::vector<ConversationCheckpoint>* moved) {
+                                std::vector<ConversationCheckpoint>* moved,
+                                const ConversationCheckpoint* retained_live) {
     static const bool ptr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -600,16 +609,21 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     const auto p0 = now();
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+    if (retained_live != nullptr &&
+        (retained_live->ids != view.ids || retained_live->imgs != view.images))
+        return fail(error, "retained running state does not match the K/V prefix");
+    if (retained_live != nullptr && !conversation_checkpoint_validate(*retained_live, ss, g, error))
+        return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
-    if (storage != nullptr && !storage->empty()) {   // the running state into a dropped checkpoint's vectors
+    if (retained_live == nullptr && storage != nullptr && !storage->empty()) {
         captured.live = std::move(storage->back());
         storage->pop_back();
         captured.live.stage_parts.clear();
     }
-    captured.live.ids = view.ids; captured.live.imgs = view.images;
+    if (retained_live == nullptr) { captured.live.ids = view.ids; captured.live.imgs = view.images; }
     const auto p1 = now();
     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
 #ifdef STRATA_WITH_LOOP
@@ -637,7 +651,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // their replacement would join the copy just launched
     for (auto& k : captured.kv) k.pending.reset();
     bool live_staged = false;
-    const bool live_saved = checkpoint_save(captured.live, ss, g, error, live_staged);
+    const bool live_saved = retained_live != nullptr || checkpoint_save(captured.live, ss, g, error, live_staged);
+    if (retained_live != nullptr) captured.live = *retained_live;
     // STRATA_CKPT_ASYNC: the running state lands in live.gdn after the save returns; the image waits for that copy
     // before the vector is freed (an eviction within the copy's ~70 ms), as `pending` does for the K/V.  The join is
     // selective: a no-op once the copy has landed or another checkpoint's is in flight.
@@ -662,7 +677,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     };
     for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);
     if (draft) kv_need += stage_bytes(*draft, false);
-    const bool staged = conversation_park_async_begin(kv_need);
+    // Pooled host chunks are already stable. Keep the private tail and index
+    // transfers synchronous for shared parks: a replacement can publish only
+    // once every byte has landed, and async join does not return copy errors.
+    const bool sharing = uses_shared_kv(ss) || (draft && draft->prefix_pool);
+    const bool staged = conversation_park_async_begin(sharing ? 0 : kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)
@@ -727,6 +746,22 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     }
     image = std::move(captured);
     return true;
+}
+
+bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
+                                const SessionState& ss, const ModelGeometry& g,
+                                const QsaState* draft, std::string& error,
+                                ConversationKvReuse reuse, size_t* reused_bytes,
+                                std::vector<ConversationCheckpoint>* storage,
+                                std::vector<ConversationCheckpoint>* moved) {
+    return snapshot_save(image, view, ss, g, draft, error, std::move(reuse), reused_bytes, storage, moved, nullptr);
+}
+
+bool conversation_snapshot_save_at(SavedConversation& image, const ConversationView& view,
+                                   const SessionState& ss, const ModelGeometry& g,
+                                   const ConversationCheckpoint& retained_live, std::string& error,
+                                   std::vector<ConversationCheckpoint>* storage) {
+    return snapshot_save(image, view, ss, g, nullptr, error, {}, nullptr, storage, nullptr, &retained_live);
 }
 
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
@@ -812,6 +847,33 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
 }
 
+bool conversation_snapshot_slice(SavedConversation& out, const SavedConversation& source, int64_t upto,
+                                 const SessionState& ss, const ModelGeometry& g, const QsaState* draft,
+                                 std::string& error) {
+    const auto anchor = std::find_if(source.checkpoints.begin(), source.checkpoints.end(),
+        [&](const ConversationCheckpoint& c) { return (int64_t) c.ids.size() == upto; });
+    if (anchor == source.checkpoints.end()) return fail(error, "no checkpoint at the requested prefix");
+    conversation_park_join_for(source);
+    out.geometry = source.geometry;
+    out.layer_lo = source.layer_lo;
+    out.layer_hi = source.layer_hi;
+    out.cvec = source.cvec;
+#ifdef STRATA_WITH_LOOP
+    out.loop_key = source.loop_key;
+#endif
+    for (const auto& c : source.checkpoints) {
+        if ((int64_t) c.ids.size() > upto) continue;
+        conversation_checkpoint_join(c.gdn.data());
+        out.checkpoints.push_back(c);
+    }
+    out.live = *anchor;
+    const size_t layers = owned_qsa(ss);
+    out.kv.resize(source.kv.size());
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_slice(out.kv[j], source.kv[j], owned(ss, j), g, upto, true, error)) return false;
+    return !draft || conversation_kv_slice(out.kv.back(), source.kv.back(), *draft, g, upto, false, error);
+}
+
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
 
 bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
@@ -822,7 +884,7 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     plan = {};
     // The background park join reports a failed copy only in the log.  Do not
     // destructively exchange an image that could have been filled that way.
-    if (!block_bytes || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
+    if (!block_bytes || incoming.pool_prefix() || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
         std::getenv("STRATA_PARK_ASYNC") || std::getenv("STRATA_CKPT_ASYNC") ||
         std::getenv("STRATA_SNAPSHOT_VERIFY") || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") ||
         std::getenv("STRATA_CKPT_REREAD") || incoming.live.dev_tag) return false;

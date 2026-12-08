@@ -83,6 +83,16 @@ class EngineNonFinite(ValueError):
     ends one that had started (as "length").  A ValueError, so a stream that has started reports it as an error event."""
 
 
+class PoolFull(ValueError):
+    """The active requests hold the available shared KV chunks; the request may retry."""
+
+    retry_after = 10
+
+
+def engine_error(message: str) -> ValueError:
+    return PoolFull(message) if message.startswith("KV pool full") else ValueError(message)
+
+
 class SessionRefused(ValueError):
     """Disk sessions: the engine refused or failed a SAVE / RESTORE and is still in step (`SERR <kind> <published>
     <reason>`).  `kind` is the engine's category - invalid (400), storage (507), memory (503), io (500); `published`:

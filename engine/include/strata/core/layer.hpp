@@ -51,6 +51,8 @@
 
 namespace strata::core {
 
+class KvPool;
+
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
 /// Configure before session capture; captured graphs retain the selected implementation.
 /// Does not change GR, PLE or the shared expert's scalar gate.
@@ -246,8 +248,9 @@ struct QsaState {
     uint8_t* host_cpu_base = nullptr;
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
+    KvPool* prefix_pool = nullptr; ///< immutable complete host chunks, when enabled on the attached pool
     strata::kernels::KvStreamMap map;
-    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    int64_t idx_pooled_rows = 0;     ///< capacity of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -284,7 +287,10 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+/// The elastic streamed layout excludes the resident payload and pooled index from the arena. Returns 0
+/// if the requested layout is unsupported.
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+                         bool elastic_qsa = false);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -314,6 +320,20 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// A shared KV pool (kv_pool.hpp): a streamed state takes no host copy of its own, the pool attaches one. Set before
+/// initializing the sessions.
+void qsa_set_kv_shared_host(bool enabled);
+struct QsaHostAllocation {
+    strata::kernels::KvHostPools pools;
+    uint8_t* cpu_base = nullptr;
+    uint8_t* device_base = nullptr;
+    size_t bytes = 0;
+};
+/// Size of the mapped backing store, including alignment space; zero if the size overflows.
+uint64_t qsa_host_alloc_bytes(const ModelGeometry& g, const QsaState& st, int64_t pages);
+/// Pins `pages` blocks of host K/V in `st`'s format, device-mapped, and points `out`'s arrays into it (the layout
+/// of kv_stream.hpp). False when the driver refuses to pin.
+bool qsa_host_alloc(const ModelGeometry& g, const QsaState& st, int64_t pages, QsaHostAllocation& out);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
@@ -331,15 +351,22 @@ inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
+struct QsaDeviceResidency {
+    VmmRange window;
+    VmmRange index;
+};
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        QsaDeviceResidency* residency = nullptr);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// An elastic streamed state clears only its committed mappings.
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream,
+                    const QsaDeviceResidency* residency = nullptr, uint64_t mapped_index_bytes = 0);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

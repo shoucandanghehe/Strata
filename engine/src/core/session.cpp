@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -30,11 +31,33 @@
 #define STRATA_SPIN_PAUSE() strata_cpu_pause()
 
 namespace strata::core {
+
+struct SessionQsaResidency {
+    std::unique_ptr<QsaDeviceResidency[]> layers;
+    uint64_t granularity = 0;
+    uint64_t index_row_bytes = 0;
+    int64_t index_block = 0;
+    int64_t index_chunks = 0;   // committed index prefix, identical across layers; zero also means no window
+    bool poisoned = false;     // the driver refused a rollback/release; no mapping may be used
+};
+
 namespace {
 
 constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
+
+// Keep the handle in VmmRange if the driver refuses to unmap; later teardown can retry it.
+bool qsa_unmap_range(VmmRange& range, int64_t lo, int64_t hi) {
+    bool ok = true;
+    for (int64_t j = lo; j < hi; ++j) {
+        if (!range.mapped(j)) continue;
+        const VmmChunk chunk = range.unmap(j);
+        if (chunk) vmm_chunk_free(chunk);
+        else ok = false;
+    }
+    return ok;
+}
 
 /// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
 /// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
@@ -52,9 +75,12 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool borrow_rope, bool elastic_qsa) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    if (elastic_qsa && (g.qsa_interval <= 0 || layer_hi / g.qsa_interval <= layer_lo / g.qsa_interval ||
+                        qsa_state_bytes(g, max_cells, false, 0, true) == 0)) return 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
@@ -70,9 +96,11 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K). A borrowing
+    // session carries none.
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+        n += qsa_state_bytes(g, max_cells, !borrow_rope, 0, elastic_qsa) +
+             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, elastic_qsa);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -81,9 +109,25 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, const QsaState* share_rope, bool elastic_qsa) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    std::shared_ptr<SessionQsaResidency> residency;
+    if (elastic_qsa) {
+        if (g.qsa_interval <= 0 || layer_hi / g.qsa_interval <= layer_lo / g.qsa_interval ||
+            qsa_state_bytes(g, max_cells, false, 0, true) == 0) {
+            std::fprintf(stderr, "strata: elastic QSA requires CUDA and Qwen4 INT8 shared-host streamed K/V\n");
+            return 0;
+        }
+        if (!vmm_available()) {
+            std::fprintf(stderr, "strata: elastic QSA requires CUDA device virtual memory support\n");
+            return 0;
+        }
+        residency = std::make_shared<SessionQsaResidency>();
+        residency->granularity = vmm_granularity();
+        residency->index_row_bytes = (uint64_t) g.idx_key_dim * sizeof(float);
+        residency->index_block = g.idx_block;
+    }
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -123,7 +167,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
+    // With `share_rope` the primary borrows too, from the other session.
+    const uint64_t first = qsa_state_bytes(g, max_cells, share_rope == nullptr, 0, elastic_qsa);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, elastic_qsa);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
@@ -131,15 +177,32 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 #else
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
 #endif
+    if (residency) residency->layers = std::make_unique<QsaDeviceResidency[]>((size_t) s.qsa_alloc);
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? share_rope : &s.qsa_states[s.qsa_ord0],
+                           0, residency ? &residency->layers[j] : nullptr) == 0) {
+            if (residency) {
+                // The reserved VA is still private to this init and no QSA graph uses it.
+                session_release(s);
+                auto& pin = pin_detail::st();
+                std::lock_guard<std::mutex> lock(pin.mu);
+                for (int64_t l = 0; l <= j; ++l) {
+                    const QsaState& q = s.qsa_states[s.qsa_ord0 + l];
+                    pin_detail::free_locked(pin, q.host_step);
+                    pin_detail::free_locked(pin, q.host_pos);
+                }
+                delete[] s.qsa_states;
+                s.qsa_states = nullptr;
+            }
             return 0;
+        }
+    }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -150,6 +213,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
+    s.qsa_residency = std::move(residency);
     return used;
 }
 
@@ -232,11 +296,137 @@ void session_release(SessionState& s) {
     s.gdn_defer_device = -1;
     s.gdn_defer_layers = 0;
     s.gdn_defer_state_stride = 0;
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+    if (s.qsa_residency) {
+        std::string error;
+        if (session_unmap_qsa(s, error)) s.qsa_residency.reset();
+        else std::fprintf(stderr, "strata: %s\n", error.c_str());
+    }
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.owns_rope) {
+            strata::kernels::rope_table_release(q.cos_tab);
+            q.owns_rope = false;
         }
+    }
+}
+
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error) {
+    if (!s.qsa_residency) return true;
+    auto& r = *s.qsa_residency;
+    if (r.poisoned) {
+        error = "elastic QSA: unusable mappings; release and restore the session before reuse";
+        return false;
+    }
+    if (cells < 0 || cells > s.max_cells) {
+        error = "elastic QSA: invalid mapped cell extent";
+        return false;
+    }
+    const uint64_t gran = r.granularity;
+    // Include the moving spare key and the guard row, as in the fixed-capacity layout.
+    const uint64_t index_bytes = (uint64_t) (cells / r.index_block + 2) * r.index_row_bytes;
+    const int64_t target = (int64_t) (align_up(index_bytes, gran) / gran);
+    const int64_t old = r.index_chunks;
+    if (target <= old) return true;
+
+    uint64_t additional_bytes = (uint64_t) (target - old) * gran * (uint64_t) s.qsa_alloc;
+    if (old == 0)
+        for (int64_t j = 0; j < s.qsa_alloc; ++j)
+            additional_bytes += (uint64_t) r.layers[j].window.chunks() * gran;
+    size_t free_bytes = 0, total_bytes = 0;
+    const cudaError_t budget = cudaMemGetInfo(&free_bytes, &total_bytes);
+    if (budget != cudaSuccess || additional_bytes > free_bytes) {
+        error = budget != cudaSuccess
+                    ? std::string("elastic QSA: CUDA memory query: ") + cudaGetErrorString(budget)
+                    : "elastic QSA: need " + std::to_string(additional_bytes) +
+                          " additional CUDA bytes, only " + std::to_string(free_bytes) + " free";
+        return false;
+    }
+
+    auto rollback = [&] {
+        bool ok = true;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            auto& layer = r.layers[j];
+            if (!qsa_unmap_range(layer.index, old, target)) ok = false;
+            if (old == 0 && !qsa_unmap_range(layer.window, 0, layer.window.chunks())) ok = false;
+        }
+        if (!ok) {
+            r.poisoned = true;
+            error += "; CUDA refused rollback, session must be released before reuse";
+        }
+        return false;
+    };
+    const auto allocate = [] { return VmmChunk{0}; };
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        auto& layer = r.layers[j];
+        if ((old == 0 && !layer.window.map_range(0, layer.window.chunks(), allocate)) ||
+            !layer.index.map_range(old, target, allocate)) {
+            error = "elastic QSA: could not map CUDA device memory";
+            return rollback();
+        }
+    }
+    // Do not clear the existing prefix on growth; it is live index state.
+    cudaError_t zero = cudaSuccess;
+    for (int64_t j = 0; j < s.qsa_alloc && zero == cudaSuccess; ++j) {
+        auto& layer = r.layers[j];
+        if (old == 0)
+            zero = cudaMemsetAsync(layer.window.base(), 0, (size_t) layer.window.chunks() * gran, nullptr);
+        if (zero == cudaSuccess)
+            zero = cudaMemsetAsync(layer.index.base() + (uint64_t) old * gran, 0, (size_t) (target - old) * gran, nullptr);
+    }
+    const cudaError_t sync = cudaStreamSynchronize(nullptr);
+    if (sync != cudaSuccess) {
+        // Cannot prove the queued writes have stopped. Keep ownership, but forbid access until teardown.
+        r.poisoned = true;
+        error = std::string("elastic QSA: CUDA initialization synchronization: ") + cudaGetErrorString(sync);
+        return false;
+    }
+    if (zero != cudaSuccess) {
+        error = std::string("elastic QSA: CUDA initialization: ") + cudaGetErrorString(zero);
+        return rollback();
+    }
+    r.index_chunks = target;
+    return true;
+}
+
+bool session_unmap_qsa(SessionState& s, std::string& error) {
+    if (!s.qsa_residency) return true;
+    auto& r = *s.qsa_residency;
+    if (r.index_chunks == 0 && !r.poisoned) return true;
+    cudaError_t idle = cudaDeviceSynchronize();
+    if (idle == cudaSuccess) idle = cudaGetLastError();
+    if (idle != cudaSuccess) {
+        error = std::string("elastic QSA: CUDA synchronization before release: ") + cudaGetErrorString(idle);
+        return false;
+    }
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        strata::kernels::kv_stream_reset(s.qsa_states[s.qsa_ord0 + j].map, nullptr);
+    const cudaError_t sync = cudaStreamSynchronize(nullptr);
+    if (sync != cudaSuccess) {
+        r.poisoned = true;
+        error = std::string("elastic QSA: resetting CUDA resident routing: ") + cudaGetErrorString(sync);
+        return false;
+    }
+
+    bool ok = true;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        auto& layer = r.layers[j];
+        if (!qsa_unmap_range(layer.index, 0, layer.index.chunks())) ok = false;
+        if (!qsa_unmap_range(layer.window, 0, layer.window.chunks())) ok = false;
+    }
+    r.index_chunks = 0;
+    r.poisoned = !ok;
+    if (!ok) error = "elastic QSA: CUDA refused to unmap device memory; retry release before reuse";
+    return ok;
+}
+
+uint64_t session_qsa_mapped_bytes(const SessionState& s) {
+    uint64_t bytes = 0;
+    if (s.qsa_residency)
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            const auto& layer = s.qsa_residency->layers[j];
+            bytes += layer.index.mapped_bytes() + layer.window.mapped_bytes();
+        }
+    return bytes;
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -271,7 +461,11 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    const auto* residency = s.qsa_residency.get();
+    const uint64_t index_bytes = residency && !residency->poisoned
+                                     ? (uint64_t) residency->index_chunks * residency->granularity : 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream, residency ? &residency->layers[j] : nullptr, index_bytes);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls

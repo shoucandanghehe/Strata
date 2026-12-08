@@ -1,8 +1,11 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/kv_pool.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -79,10 +82,11 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode, bool single_host = false) {
+    Fixture(int fmt, int mode, bool single_host = false, int64_t pages = 24, ModelGeometry geometry = {})
+        : g(geometry) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
-        st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
+        st.n_pages = pages; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
@@ -579,11 +583,369 @@ void full_session(int fmt, int mode, int experts) {
     check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
 }
+
+void pooled_snapshots() {
+    constexpr int64_t chunk = 4LL << KvPool::kChunkShift;
+    constexpr int64_t cells = 2 * chunk;
+    Fixture a(kKvInt8, 1, false, cells / 4);
+    Fixture b(kKvInt8, 1, false, cells / 4);
+    Fixture resident(kKvInt8, 0, false, cells / 4);
+    SessionState lane_a{}, lane_b{};
+    lane_a.max_cells = lane_b.max_cells = cells;
+    lane_a.qsa_alloc = lane_b.qsa_alloc = 1;
+    lane_a.qsa_states = &a.state;
+    lane_b.qsa_states = &b.state;
+    KvPool pool;
+    std::string err;
+    check(pool.init(a.g, lane_a, 2 * cells, err), "allocate the test KV pool");
+    check(pool.attach(lane_a, err) && pool.attach(lane_b, err), "attach the test lanes");
+    check(pool.reserve(lane_a, chunk) && pool.reserve(lane_b, chunk) &&
+          pool.reserve(lane_a, cells) && pool.reserve(lane_b, cells) && pool.free_cells() == 0,
+          "interleave two lanes' chunks until the physical pool is full");
+    check(a.state.host.contiguous(0, a.state.n_pages) == chunk / 4 &&
+          b.state.host.contiguous(0, b.state.n_pages) == chunk / 4, "both lanes are physically noncontiguous");
+
+    resident.fill(13);
+    ConversationKv want_a, want_b, got;
+    check(conversation_kv_save(want_a, resident.state, a.g, cells, true, err), "capture resident A reference");
+    check(conversation_kv_restore(want_a, a.state, a.g, cells, true, err), "restore A through a pooled layout");
+    resident.fill(177);
+    check(conversation_kv_save(want_b, resident.state, a.g, cells, true, err), "capture distinct resident B reference");
+    check(conversation_kv_copy(resident.state, b.state, a.g, cells, true, err), "copy resident B to its pooled lane");
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_save(got, b.state, a.g, cells, true, err) && equal(got,want_b), "read B through its chunk table");
+    check(conversation_kv_save(got, a.state, a.g, cells, true, err) && equal(got,want_a), "writing B did not touch A");
+    check(conversation_kv_copy(a.state, resident.state, a.g, cells, true, err), "copy pooled A back to resident memory");
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_save(got, resident.state, a.g, cells, true, err) && equal(got,want_a), "resident A is restored byte for byte");
+
+    SessionKvSource source;
+    check(conversation_kv_source(source, a.state, a.g, cells, true, err), "prepare a pooled disk source");
+    const size_t start = want_a.k.size() / 2 - 11;
+    std::array<uint8_t,31> from_pool{}, from_image{};
+    check(source.read(0,start,from_pool.data(),from_pool.size()) &&
+          want_a.k.read(from_image.data(),start,from_image.size()) && from_pool == from_image,
+          "disk source reads an unaligned range crossing the physical chunk boundary");
+    const int64_t prefix = chunk + 4;
+    ConversationKv want_prefix;
+    check(conversation_kv_save(want_prefix, resident.state, a.g, prefix, true, err), "capture a resident reference prefix");
+    check(conversation_kv_restore_prefix(want_a, b.state, a.g, cells, prefix, true, err),
+          "restore a prefix across the pooled chunk boundary");
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_save(got, b.state, a.g, prefix, true, err) && equal(got,want_prefix),
+          "prefix restoration into another pooled lane preserves every byte");
+
+    KvPool::Reservation parked, competitor;
+    const auto version_full = pool.version();
+    const auto* source_table = a.state.host.chunk;
+    const auto* target_table = b.state.host.chunk;
+    const std::array<int32_t,2> chunks_a{a.state.host.chunk_host[0], a.state.host.chunk_host[1]};
+    std::array<int32_t,2> device_chunks{};
+    check(pool.park(lane_a, parked) && pool.reserved_cells(lane_a) == 0 &&
+          pool.reserved_cells(parked) == cells && pool.free_cells() == 0,
+          "park A from its executor without freeing its physical chunks");
+    const auto version_parked = pool.version();
+    check(version_parked == version_full + 1, "park publishes new ownership without changing free capacity");
+    cuda_check(cudaMemcpy(device_chunks.data(), source_table, sizeof(device_chunks), cudaMemcpyDeviceToHost));
+    const auto trash = (int32_t) (pool.total_cells() / chunk);
+    check(device_chunks == std::array<int32_t,2>{trash, trash} &&
+          a.state.host.chunk_host[0] == trash && a.state.host.chunk_host[1] == trash,
+          "park invalidates the source host and device tables");
+    auto detached = b.state;
+    const auto mapping = pool.host_chunks(parked);
+    check(mapping.size() == chunks_a.size(), "detached reservation exposes its full host mapping");
+    detached.host.chunk_host = mapping.data();
+    check(conversation_kv_save(got, detached, a.g, cells, false, err) &&
+          got.k == want_a.k && got.v == want_a.v && got.k_scale == want_a.k_scale && got.v_scale == want_a.v_scale,
+          "snapshot uses detached chunks even while both executors' tables contain other mappings");
+    check(!pool.reserve(competitor, 1) && !pool.reserve(parked, cells + 1) &&
+          !pool.park(lane_b, parked) && !pool.bind(parked, lane_b) &&
+          pool.reserved_cells(competitor) == 0 && pool.reserved_cells(parked) == cells &&
+          pool.reserved_cells(lane_b) == cells && pool.version() == version_parked,
+          "parked chunks cannot be claimed, grown past capacity, overwritten, or bound over active KV");
+
+    pool.release(lane_b);
+    check(pool.reserve(competitor, 1) && pool.reserve(competitor, chunk + 1) &&
+          pool.reserved_cells(competitor) == cells && pool.reserved_cells(lane_a) == 0 &&
+          pool.reserved_cells(lane_b) == 0 && pool.free_cells() == 0,
+          "logical admission grows independently of either executor");
+    KvPool::Reservation moved(std::move(parked));
+    const auto version_unbound = pool.version();
+    check(pool.reserved_cells(parked) == 0 && pool.reserved_cells(moved) == cells &&
+          pool.bind(moved, lane_b) && pool.reserved_cells(moved) == 0,
+          "move parked ownership and bind to a different executor");
+    check(pool.version() == version_unbound + 1, "bind publishes new ownership without changing free capacity");
+    cuda_check(cudaMemcpy(device_chunks.data(), target_table, sizeof(device_chunks), cudaMemcpyDeviceToHost));
+    check(b.state.host.chunk == target_table && device_chunks == chunks_a &&
+          b.state.host.chunk_host[0] == chunks_a[0] && b.state.host.chunk_host[1] == chunks_a[1],
+          "rebind publishes the same ordered physical chunks at the target's fixed table address");
+    check(conversation_kv_save(got, b.state, a.g, cells, false, err) &&
+          got.k == want_a.k && got.v == want_a.v && got.k_scale == want_a.k_scale && got.v_scale == want_a.v_scale,
+          "detached rebind preserves every INT8 code and scale byte without moving the index");
+
+    pool.release(competitor);
+    check(pool.free_cells() == cells && pool.reserved_cells(competitor) == 0,
+          "explicit release returns only detached chunks");
+    pool.release(lane_b);
+    {
+        KvPool::Reservation oversized;
+        check(pool.reserve(oversized, cells + 1) && !pool.bind(oversized, lane_a) &&
+              pool.reserved_cells(oversized) == cells + chunk && pool.reserved_cells(lane_a) == 0,
+              "bind refuses a reservation larger than the attached table");
+    }
+    check(pool.free_cells() == pool.total_cells(), "attached, detached and RAII release leave no chunks held");
+}
+
+void shared_snapshots() {
+    constexpr int64_t chunk = 4LL << KvPool::kChunkShift;
+    constexpr int64_t cells = 3 * chunk, captured = 2 * chunk + 5, branch = chunk + 5;
+    Fixture a(kKvInt8, 1, false, cells / 4), b(kKvInt8, 1, false, cells / 4);
+    Fixture resident(kKvInt8, 0, false, cells / 4);
+    auto& g = a.g;
+    g.n_layers = 4;
+    SessionState lane_a{}, lane_b{};
+    lane_a.max_cells = lane_b.max_cells = cells;
+    lane_a.qsa_alloc = lane_b.qsa_alloc = 1;
+    lane_a.layer_hi = g.n_layers;
+    lane_a.gdn_alloc = g.n_gdn_layers();
+    lane_a.qsa_states = &a.state;
+    lane_b.qsa_states = &b.state;
+    KvPool pool;
+    std::string err;
+    ConversationStateSizes state_sizes;
+    check(conversation_session_sizes(g, lane_a, state_sizes, err) && state_sizes.gdn >= (size_t(1) << 20),
+          "fixture has enough GDN state to exercise the checkpoint staging policy");
+    a.alloc(lane_a.gdn_state, state_sizes.gdn);
+    a.alloc(a.state.idx_tail, state_sizes.tail);
+    a.alloc(a.state.idx_dead, state_sizes.dead);
+    a.alloc(a.state.idx_block_pos, state_sizes.block_pos);
+    cuda_check(cudaMemset(lane_a.gdn_state, 0x31, state_sizes.gdn));
+    cuda_check(cudaMemset(a.state.idx_tail, 0x42, state_sizes.tail));
+    cuda_check(cudaMemset(a.state.idx_dead, 0x53, state_sizes.dead));
+    cuda_check(cudaMemset(a.state.idx_block_pos, 0x64, state_sizes.block_pos));
+    pool.set_share_prefix(true);
+    const uint64_t kv_bytes = ((resident.sizes[0] + resident.sizes[1] + resident.sizes[2] + resident.sizes[3]) /
+                              cells) * (2 * cells + chunk) + 1024;
+    const uint64_t pinned_before = qsa_kv_host_bytes();
+    check(!pool.init(a.g, lane_a, 2 * cells, err, kv_bytes - 1) && !pool.active() &&
+          qsa_kv_host_bytes() == pinned_before, "too small a combined budget fails before pinning any backing memory");
+    check(pool.init(a.g, lane_a, 2 * cells, err, kv_bytes) && pool.pinned_bytes() == kv_bytes &&
+          pool.attach(lane_a, err) && pool.attach(lane_b, err), "a combined budget covering the backing store exactly fits");
+    check(pool.reserve(lane_a, chunk) && pool.reserve(lane_b, chunk) &&
+          pool.reserve(lane_a, cells) && pool.reserve(lane_b, cells),
+          "reserve non-contiguous chunks and an independent final tail");
+    const std::vector<int32_t> source_chunks{a.state.host.chunk_host[0], a.state.host.chunk_host[1]};
+    const int32_t target_tail = b.state.host.chunk_host[2];
+
+    resident.fill(13);
+    ConversationKv flat, expected_branch, got;
+    check(conversation_kv_save(flat, resident.state, a.g, captured, true, err) &&
+          conversation_kv_save(expected_branch, resident.state, a.g, branch, true, err) &&
+          conversation_kv_restore(flat, a.state, a.g, captured, true, err), "populate the source's codes, scales and index");
+    const std::vector<int32_t> ids(captured, 13);
+    const std::vector<ConversationImageKey> images{{1, 1234}};
+    ConversationCheckpoint anchor;
+    anchor.ids.assign(ids.begin(), ids.begin() + branch);
+    anchor.imgs = images;
+    check(ckpt_save(anchor, lane_a, g, err), "save state at the matched checkpoint");
+    const std::vector<ConversationCheckpoint> checkpoints{anchor};
+    const ConversationView view{ids, images, checkpoints, true};
+    SavedConversation snapshot;
+    check(conversation_snapshot_save(snapshot, view, lane_a, g, nullptr, err),
+          "capture immutable chunks, private tail and running state through the whole-session path");
+    check(!snapshot.pending && !snapshot.live_pending && snapshot.live.ids == ids && snapshot.live.imgs == images &&
+          snapshot.live.gdn.size() == state_sizes.gdn && snapshot.live.gdn.back() == 0x31,
+          "a shared park publishes complete checkpoint and K/V copies even when async staging is configured");
+    const auto& shared = snapshot.kv.front();
+    check(shared.prefix && snapshot.pool_prefix() == shared.prefix.get() && shared.prefix->chunks() == source_chunks &&
+          shared.bytes() < flat.bytes() &&
+          shared.k.shared_size() == flat.k.size() / size_t(flat.cells) * size_t(2 * chunk) &&
+          shared.pooled.shared_size() == 0 && equal(shared, flat),
+          "aliasing omits full host payload from the estimate without changing logical snapshot bytes");
+    auto owned_target = b.state;
+    owned_target.prefix_pool = nullptr; // read the target independently of the aliased capture path
+    check(conversation_kv_restore_prefix(shared, b.state, b.g, captured, branch, true, err) &&
+          conversation_kv_save(got, owned_target, b.g, branch, true, err) && equal(got, expected_branch) &&
+          b.state.host.chunk_host[0] == source_chunks[0] && b.state.host.chunk_host[1] != source_chunks[1] &&
+          b.state.host.chunk_host[2] == target_tail && pool.reserved_cells(lane_b) == cells,
+          "checkpoint restore shares only whole chunks, copies a tail inside an alias, and preserves reservation");
+    check(conversation_kv_restore(shared, b.state, b.g, captured, true, err) &&
+          conversation_kv_save(got, owned_target, b.g, captured, true, err) && equal(got, flat) &&
+          b.state.host.chunk_host[1] == source_chunks[1] && b.state.host.chunk_host[2] == target_tail,
+          "whole restore installs the other shared chunk and writes the private captured tail");
+    const auto version = pool.version();
+    check(conversation_kv_restore(shared, b.state, b.g, captured, true, err) && pool.version() == version,
+          "repeated layer installation leaves the table and reservation untouched");
+
+    ConversationKv other;
+    resident.fill(177);
+    check(conversation_kv_save(other, resident.state, a.g, branch, true, err) &&
+          conversation_kv_restore_prefix(other, b.state, b.g, branch, branch, true, err) &&
+          conversation_kv_save(got, owned_target, b.g, branch, true, err) && equal(got, other) &&
+          b.state.host.chunk_host[0] != source_chunks[0] && b.state.host.chunk_host[1] != source_chunks[1] &&
+          equal(shared, flat), "owned image restore detaches both destination chunks and preserves the donor bytes");
+
+    // The matched checkpoint lies inside a full aliased block, with two private
+    // blocks needed for the continuation. Only one is free until the donor goes.
+    SavedConversation matched;
+    check(conversation_snapshot_slice(matched, snapshot, branch, lane_a, g, nullptr, err),
+          "take a checkpoint without retaining the donor's unmatched blocks");
+    check(matched.live.gdn == anchor.gdn && matched.live.imgs == images &&
+          matched.checkpoints.size() == 1 && matched.pool_prefix()->chunks() == std::vector<int32_t>{source_chunks[0]},
+          "keep the checkpoint and just the complete reusable block");
+    pool.release(lane_b);
+    pool.release(lane_a);
+    check(pool.reserve(lane_b, cells) && pool.free_cells() == chunk &&
+          !pool.reserve(lane_a, cells, *snapshot.pool_prefix(), branch) &&
+          pool.can_reserve(lane_a, cells, *matched.pool_prefix(), branch, {snapshot.pool_prefix()}),
+          "the continuation fits only after a full old-branch spill");
+    namespace fs = std::filesystem;
+    const auto file = fs::temp_directory_path() /
+        ("strata-kv-slice-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const SessionFileIdentity id{1, 2};
+    uint64_t bytes = 0;
+    check(session_file_write(file, snapshot, id, bytes, err), "keep the old branch on disk before releasing blocks");
+    snapshot = {};
+    check(pool.reserve(lane_a, cells, *matched.pool_prefix(), branch) &&
+          conversation_snapshot_restore_prefix(matched, branch, lane_a, g, nullptr, err) == ConversationRestore::restored,
+          "admit the new suffix and restore the matched prefix under KV pressure");
+    auto owned_source = a.state;
+    owned_source.prefix_pool = nullptr;
+    check(conversation_kv_save(got, owned_source, a.g, branch, true, err) && equal(got, expected_branch),
+          "retained prefix and boundary page are byte-identical after the old blocks were reused");
+    SavedConversation on_disk;
+    check(session_file_read(file, id, on_disk, bytes, err) && on_disk.live.ids == ids &&
+          on_disk.live.imgs == images && equal(on_disk.kv.front(), flat), "the full old branch remains recoverable");
+    fs::remove(file);
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+void elastic_qsa_snapshot() {
+    if (!vmm_available()) {
+        std::puts("conversation_snapshot_test: elastic QSA skipped (CUDA VMM unavailable)");
+        return;
+    }
+    auto g = kCompiledGeometry;
+    g.n_layers = g.qsa_interval;
+    constexpr int64_t tokens = 9;
+    Fixture seed(kKvInt8, 0, false, 3, g);
+    const uint64_t gran = vmm_granularity();
+    const auto sh = qsa_shapes(g);
+    // The guard row, not just completed blocks, crosses the first CUDA allocation boundary.
+    const int64_t grow = ((int64_t) (gran / (g.idx_key_dim * sizeof(float))) - 1) * g.idx_block;
+    const int64_t resident_cells = std::max(qsa_kv_resident_min(), 1024 * sh.page_size);
+    const int64_t cells = std::max(grow, resident_cells) + 2 * sh.page_size;
+    constexpr int64_t k = 10;
+    qsa_set_kv_resident(resident_cells);
+    qsa_set_kv_int8(true);
+    check(session_bytes(g, cells, k, 0, -1, false, true) == 0, "elastic QSA rejects private host K/V");
+    qsa_set_kv_shared_host(true);
+    check(session_bytes(g, resident_cells, k, 0, -1, false, true) == 0, "elastic QSA rejects a fully resident layout");
+    const uint64_t bytes = session_bytes(g, cells, k, 0, -1, false, true);
+    check(bytes > 0 && bytes < session_bytes(g, cells, k), "elastic arena excludes the window and index");
+    void* arena = nullptr;
+    cuda_check(cudaMalloc(&arena, (size_t) bytes));
+    SessionState ss;
+    std::string err;
+    check(session_init(g, cells, k, arena, ss, 0, -1, nullptr, true) > 0, "reserve the elastic session");
+    auto& q = ss.qsa_states[ss.qsa_primary()];
+    const auto addresses = [&] { return qsa_attn_pools(q); };
+    const auto pools = addresses();
+    const auto* index = q.idx_pooled;
+    const auto stable = [&] {
+        auto now = addresses();
+        return q.idx_pooled == index && now.k_q == pools.k_q && now.v_q == pools.v_q &&
+               now.k_scale == pools.k_scale && now.v_scale == pools.v_scale;
+    };
+    check(q.kv_mode == 1 && q.idx_pooled_rows == cells / g.idx_block + 2 && session_qsa_mapped_bytes(ss) == 0,
+          "init reserves addresses without consuming physical payload");
+    session_zero(ss, g, nullptr, nullptr);
+    cuda_check(cudaDeviceSynchronize());
+    check(session_map_qsa(ss, 0, err), "map the minimum QSA extent");
+    const uint64_t minimum = session_qsa_mapped_bytes(ss);
+    check(minimum > gran && stable(), "minimum maps the window and one index chunk at their reserved addresses");
+    const auto read_float = [](const float* p) {
+        float out = -1;
+        cuda_check(cudaMemcpy(&out, p, sizeof(out), cudaMemcpyDeviceToHost));
+        return out;
+    };
+    const float marker = 2;
+    cuda_check(cudaMemcpy(q.idx_pooled, &marker, sizeof(marker), cudaMemcpyHostToDevice));
+    check(session_map_qsa(ss, grow, err) && session_qsa_mapped_bytes(ss) == minimum + gran && stable(),
+          "crossing the index boundary grows physical memory without moving any pointers");
+    check(read_float(q.idx_pooled) == marker && read_float(q.idx_pooled + gran / sizeof(float)) == 0,
+          "growth preserves old index bytes and zeroes the newly mapped guard row");
+    check(session_map_qsa(ss, 0, err) && !session_map_qsa(ss, cells + 1, err) &&
+          session_qsa_mapped_bytes(ss) == minimum + gran && read_float(q.idx_pooled) == marker,
+          "a smaller map or invalid extent cannot discard live data");
+
+    KvPool pool;
+    pool.set_share_prefix(true);
+    check(pool.init(g, ss, tokens, err) && pool.attach(ss, err) && pool.reserve(ss, tokens),
+          "attach real authoritative shared host K/V");
+    seed.fill(31);
+    ConversationKv indexed, host, restored;
+    check(conversation_kv_save(indexed, seed.state, g, tokens, true, err) &&
+          conversation_kv_restore(indexed, q, g, tokens, true, err), "populate the pooled host K/V and index");
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    scale_inplace(q.idx_pooled, 1, 3, stream);
+    f32_to_f16_bulk(q.idx_pooled, q.k_scale, 1, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph));
+    cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    const int32_t resident = 7;
+    cuda_check(cudaMemcpy(q.page_table, &resident, sizeof(resident), cudaMemcpyHostToDevice));
+    cuda_check(cudaGraphLaunch(exec, stream));
+    check(session_unmap_qsa(ss, err) && session_qsa_mapped_bytes(ss) == 0 && stable(),
+          "idle teardown waits for queued GPU work and frees payloads but not graph addresses");
+    int32_t page = 0;
+    cuda_check(cudaMemcpy(&page, q.page_table, sizeof(page), cudaMemcpyDeviceToHost));
+    check(page == -1, "idle teardown invalidates stale device routing");
+    check(conversation_kv_save(host, q, g, tokens, false, err) && host.k == indexed.k && host.v == indexed.v &&
+          host.k_scale == indexed.k_scale && host.v_scale == indexed.v_scale,
+          "a host-only snapshot is byte-exact with the entire resident window gone");
+    pool.release(ss);
+    check(pool.reserve(ss, tokens) && conversation_kv_restore(host, q, g, tokens, false, err) &&
+          session_qsa_mapped_bytes(ss) == 0, "host-only restore does not touch the absent device payloads");
+    check(session_map_qsa(ss, tokens, err) && session_qsa_mapped_bytes(ss) == minimum && stable(),
+          "a resumed short session only maps the minimum at the original addresses");
+    uint16_t scale = 1;
+    cuda_check(cudaMemcpy(&scale, q.k_scale, sizeof(scale), cudaMemcpyDeviceToHost));
+    check(read_float(q.idx_pooled) == 0 && scale == 0, "remapped index and resident payload start zeroed");
+    session_zero(ss, g, nullptr, nullptr);
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_restore(indexed, q, g, tokens, true, err) &&
+          conversation_kv_save(restored, q, g, tokens, true, err) && equal(indexed, restored),
+          "remap and restore reproduce the indexed K/V snapshot byte for byte");
+    cuda_check(cudaMemcpy(q.idx_pooled, &marker, sizeof(marker), cudaMemcpyHostToDevice));
+    cuda_check(cudaGraphLaunch(exec, stream));
+    cuda_check(cudaStreamSynchronize(stream));
+    cuda_check(cudaMemcpy(&scale, q.k_scale, sizeof(scale), cudaMemcpyDeviceToHost));
+    check(read_float(q.idx_pooled) == 6 && scale == 0x4600, "the original graph replays against both remapped ranges");
+    cuda_check(cudaGraphExecDestroy(exec));
+    cuda_check(cudaGraphDestroy(graph));
+    cuda_check(cudaStreamDestroy(stream));
+    session_release(ss);
+    pool.release(ss);
+    cuda_check(cudaFreeHost(q.host_step));
+    cuda_check(cudaFreeHost(q.host_pos));
+    delete[] ss.qsa_states;
+    cuda_check(cudaFree(arena));
+    qsa_set_kv_shared_host(false);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_resident(0);
+}
+#endif
 }
 
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+    pooled_snapshots();
+    shared_snapshots();
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);
@@ -682,6 +1044,7 @@ int main() {
         }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    elastic_qsa_snapshot();
     if (!std::getenv("STRATA_PARK_ASYNC") && !std::getenv("STRATA_CKPT_ASYNC") &&
         !std::getenv("STRATA_SNAPSHOT_VERIFY") && !std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") &&
         !std::getenv("STRATA_CKPT_REREAD"))

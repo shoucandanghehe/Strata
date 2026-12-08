@@ -114,10 +114,11 @@ std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
     return ids;
 }
 
-bool run(int fmt) {
-    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+bool run(int fmt, bool grouped_pool = false) {
+    const char* name = grouped_pool ? "grouped pooled INT8" : fmt == k::kKvHybrid ? "k8v4"
+                       : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
+    const int64_t N = grouped_pool ? 520 : 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     std::mt19937 rng(7 + 4 * fmt);
@@ -126,7 +127,18 @@ bool run(int fmt) {
     Pools ref, slots, host;
     ref.alloc(n_blocks, s, fmt, false);
     slots.alloc(n_slots, s, fmt, false);
-    host.alloc(n_blocks, s, fmt, true);
+    constexpr int chunk_shift = 4;
+    constexpr int64_t blocks_per_chunk = 1 << chunk_shift;
+    const int64_t chunks = (n_blocks + blocks_per_chunk - 1) / blocks_per_chunk;
+    host.alloc(grouped_pool ? chunks * blocks_per_chunk : n_blocks, s, fmt, true);
+    if (grouped_pool) {
+        std::vector<int32_t> mapping((size_t) chunks);
+        for (int64_t i = 0; i < chunks; ++i) mapping[(size_t) i] = (int32_t) (chunks - 1 - i);
+        int32_t* d_mapping = dalloc<int32_t>((size_t) chunks);
+        ck(cudaMemcpy(d_mapping, mapping.data(), mapping.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "chunk mapping");
+        host.p.chunk = d_mapping;
+        host.p.chunk_shift = chunk_shift;
+    }
     int32_t* ident = dalloc<int32_t>(n_blocks);
     {
         std::vector<int32_t> t(n_blocks);
@@ -182,7 +194,18 @@ bool run(int fmt) {
         ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
         ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        if (grouped_pool) {
+            k::KvResolveGroups g;
+            g.ng = 1;
+            g.map[0] = m;
+            g.slots[0] = slots.attn(m.page_table);
+            g.host[0] = host.p;
+            g.fmt[0] = fmt;
+            g.ntok[0] = n_q;
+            k::kv_stream_resolve_groups(g, ids, steps, cap, s, nullptr);
+        } else {
+            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        }
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
@@ -210,6 +233,7 @@ bool run(int fmt) {
                 name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
+    if (grouped_pool) return bad == 0;
 
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
@@ -237,10 +261,12 @@ bool run(int fmt) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--grouped-pool") == 0) return run(k::kKvInt8, true) ? 0 : 1;
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
-    if (!a || !b || !c || !d) ++g_fail;
+    const bool grouped_pool = run(k::kKvInt8, true);
+    if (!a || !b || !c || !d || !grouped_pool) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

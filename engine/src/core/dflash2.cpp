@@ -23,6 +23,7 @@
 #include <exception>
 #include <atomic>
 #include <initializer_list>
+#include <new>
 #include <stdexcept>
 
 namespace strata::core {
@@ -406,7 +407,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     ok = ok && dev(&landing_, (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
     ring_bf16_ = kernels::df2_bf16_ring_supported();
-    const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
+    const size_t ring_bytes = ring_plane_bytes();
     for (int l = 0; ok && l < L_; ++l) {
         ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
         if (ok) vram_ += 2 * (uint64_t) ring_bytes;
@@ -845,7 +846,7 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
     if (!src.context_wait(err) || !context_wait(err)) return false;
     const OnDevice on_device(device_);
     if (cudaStreamSynchronize(src.cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: sync before a state copy"; return false; }
-    const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
+    const size_t ring_bytes = ring_plane_bytes();
     for (int l = 0; l < L_; ++l)
         if (cudaMemcpyAsync(kring_[l], src.kring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
             cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: ring copy"; return false; }
@@ -856,16 +857,133 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
     return true;
 }
 
-float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
-    if (dpend_ == nullptr) {
-        const OnDevice on_device(device_);
-        if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            dpend_ = nullptr;
-            err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
-            return nullptr;
-        }
+struct Dflash2Drafter::RuntimeImage::State {
+    const uint8_t* pack = nullptr;  // identity of the live shared allocation, not weight contents
+    int device = -1;
+    bool log_on = false, ring_bf16 = false;
+    int32_t epoch = 0;
+    int64_t have_ctx = 0, ring_hi = 0;
+    int64_t deferred_lo = 0, deferred_hi = 0;
+    int64_t tags[kRing], slot_pos[kRing];
+    std::unique_ptr<uint8_t[]> kv;
+    std::unique_ptr<float[]> deferred;
+    Lineage lineage;
+};
+
+Dflash2Drafter::RuntimeImage::RuntimeImage() = default;
+Dflash2Drafter::RuntimeImage::~RuntimeImage() = default;
+Dflash2Drafter::RuntimeImage::RuntimeImage(RuntimeImage&&) noexcept = default;
+Dflash2Drafter::RuntimeImage& Dflash2Drafter::RuntimeImage::operator=(RuntimeImage&&) noexcept = default;
+
+uint64_t Dflash2Drafter::runtime_image_bytes() const {
+    if (tag_ == nullptr) return 0;
+    return sizeof(RuntimeImage::State) + 2 * L_ * ring_plane_bytes() +
+           deferred_count() * taps_.size() * N_ * sizeof(float) +
+           cur_.bytes() + cur_.chunks.size() * sizeof(std::shared_ptr<LogChunk>);
+}
+
+bool Dflash2Drafter::transfer_runtime_ring(RuntimeImage::State& state, cudaMemcpyKind kind, std::string& err) {
+    const OnDevice on_device(device_);
+    const size_t plane = ring_plane_bytes();
+    auto copy = [&](void* dev, void* host, size_t bytes) {
+        return kind == cudaMemcpyHostToDevice ? cudaMemcpyAsync(dev, host, bytes, kind, cs_)
+                                              : cudaMemcpyAsync(host, dev, bytes, kind, cs_);
+    };
+    cudaError_t ce = cudaSuccess;
+    for (int l = 0; l < L_ && ce == cudaSuccess; ++l) {
+        ce = copy(kring_[l], state.kv.get() + (size_t) (2 * l) * plane, plane);
+        if (ce == cudaSuccess)
+            ce = copy(vring_[l], state.kv.get() + (size_t) (2 * l + 1) * plane, plane);
     }
+    if (ce == cudaSuccess) ce = copy(tag_, state.tags, sizeof(state.tags));
+    // Even on a failed submission, earlier copies may still use the image's host buffers.
+    const cudaError_t sync = cudaStreamSynchronize(cs_);
+    if (ce == cudaSuccess) ce = sync;
+    if (ce == cudaSuccess) return true;
+    err = std::string("dflash2: runtime image ring copy: ") + cudaGetErrorString(ce);
+    return false;
+}
+
+void Dflash2Drafter::transfer_runtime_deferred(RuntimeImage::State& state, bool restore) {
+    const size_t width = taps_.size() * (size_t) N_;
+    // The image stores the held interval densely, in position order, including a run that wraps.
+    for (int64_t pos = state.deferred_lo; pos < state.deferred_hi;) {
+        const int64_t slot = pos % kRing2048;
+        const int64_t rows = std::min(state.deferred_hi - pos, kRing2048 - slot);
+        float* ring = dpend_ + (size_t) slot * width;
+        float* dense = state.deferred.get() + (size_t) (pos - state.deferred_lo) * width;
+        std::memcpy(restore ? ring : dense, restore ? dense : ring, (size_t) rows * width * sizeof(float));
+        pos += rows;
+    }
+}
+
+bool Dflash2Drafter::save_runtime(RuntimeImage& image, std::string& err) try {
+    if (tag_ == nullptr || launched_) { err = "dflash2: runtime save needs an allocated drafter with no draft in flight"; return false; }
+    if (!context_wait(err)) return false;
+    auto state = std::make_unique<RuntimeImage::State>();
+    state->pack = blob_;
+    state->device = device_;
+    state->log_on = log_on_;
+    state->ring_bf16 = ring_bf16_;
+    state->epoch = epoch_;
+    state->have_ctx = have_ctx_;
+    state->ring_hi = ring_hi_;
+    state->deferred_lo = dpend_lo_;
+    state->deferred_hi = dpend_hi_;
+    state->lineage = cur_;  // token history copied, logged chunks shared copy-on-write
+    std::memcpy(state->slot_pos, slot_pos_, sizeof(slot_pos_));
+    state->kv.reset(new uint8_t[2 * L_ * ring_plane_bytes()]);
+    if (has_deferred()) {
+        state->deferred.reset(new float[deferred_count() * taps_.size() * (size_t) N_]);
+        transfer_runtime_deferred(*state, false);
+    }
+    if (!transfer_runtime_ring(*state, cudaMemcpyDeviceToHost, err)) return false;
+    image.state_ = std::move(state);
+    return true;
+} catch (const std::bad_alloc&) {
+    err = "dflash2: runtime image does not fit in host memory";
+    return false;
+}
+
+bool Dflash2Drafter::restore_runtime(RuntimeImage& image, std::string& err) try {
+    if (tag_ == nullptr || launched_) { err = "dflash2: runtime restore needs an allocated drafter with no draft in flight"; return false; }
+    if (!image) { err = "dflash2: no runtime image to restore"; return false; }
+    auto& state = *image.state_;
+    if (state.pack != blob_ || state.device != device_ || state.log_on != log_on_ || state.ring_bf16 != ring_bf16_) {
+        err = "dflash2: runtime image needs a clone of the same pack with the same ring format and ring-log setting";
+        return false;
+    }
+    if (!context_wait(err)) return false;
+    if (state.deferred_hi > state.deferred_lo && !prepare_deferred_rows(err)) return false;
+    if (!transfer_runtime_ring(state, cudaMemcpyHostToDevice, err)) return false;
+    transfer_runtime_deferred(state, true);
+    dpend_lo_ = state.deferred_lo;
+    dpend_hi_ = state.deferred_hi;
+    std::memcpy(slot_pos_, state.slot_pos, sizeof(slot_pos_));
+    epoch_ = state.epoch;
+    have_ctx_ = state.have_ctx;
+    ring_hi_ = state.ring_hi;
+    cur_ = std::move(state.lineage);
+    image.state_.reset();
+    return true;
+} catch (const std::bad_alloc&) {
+    err = "dflash2: runtime restore ran out of host memory";
+    return false;
+}
+
+bool Dflash2Drafter::prepare_deferred_rows(std::string& err) {
+    if (dpend_ != nullptr) return true;
+    const OnDevice on_device(device_);
+    if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) == cudaSuccess)
+        return true;
+    (void) cudaGetLastError();
+    dpend_ = nullptr;
+    err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
+    return false;
+}
+
+float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
+    if (!prepare_deferred_rows(err)) return nullptr;
     if (!has_deferred() || pos0 != dpend_hi_) { dpend_lo_ = pos0; dpend_hi_ = pos0; }
     dpend_hi_ = pos0 + n;
     if (dpend_hi_ - dpend_lo_ > kRing2048) dpend_lo_ = dpend_hi_ - kRing2048;

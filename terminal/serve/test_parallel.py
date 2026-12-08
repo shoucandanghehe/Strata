@@ -37,6 +37,7 @@ BDONE_MS = " 0.0" if "--zero-bdone-ms" in args else " 1.0"
 # --slotread: INFO slot_read=1, and a BGEN ... slot_read=1 whose prompt continues what its slot holds is read in the
 # slot: DONE (0 generated) and BADM <slot> 1 at once, every token of the reply a BT, BDONE ... read=<ms>
 SR = "--slotread" in args
+DYN = "--dynamic-prefix-cache" in args
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
 meta = {}            # slot -> [the request's prompt, the tokens it emitted, whether it was read in the slot]
 lines, stop = queue.Queue(), threading.Event()
@@ -51,7 +52,8 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
-      (" slot_read=1" if SR else ""), flush=True)
+      (" slot_read=1" if SR or DYN else "") +
+      (" dynamic_kv_slots=1 dynamic_prefix_cache=1" if DYN else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -95,7 +97,9 @@ def window():        # one batch window: every active slot one token
             stopped.discard(b)
             prompt_ids, emitted, in_slot = meta.pop(b, ([], [], False))
             slot_ids[b] = prompt_ids + emitted[:-1]
+            reuse = 7 if any(prompt_ids[i:i + len(LONG)] == LONG for i in range(len(prompt_ids))) else 23
             print(f"BDONE {b} {produced} {fin}{BDONE_MS}" + (" read=3.0" if in_slot else "") +
+                  (f" reused={reuse} prompt_read={len(prompt_ids) - reuse}" if DYN else "") +
                   (f" drafts={2 * produced}:{produced}" if "--drafts" in args else ""), flush=True)
             del active[b]
         else:
@@ -156,6 +160,12 @@ while True:
         toks = reply(ids)
         iids = [int(x) for x in ids]
         has = slot_ids.get(slot, []) if slot is not None else []
+        if DYN and slot is not None:
+            print(f"DONE 0 {len(iids)} 0.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
+            print(f"BADM {slot} 1", flush=True)
+            active[slot] = [toks, max_new, 0]
+            meta[slot] = [iids, [], True]
+            continue
         if SR and slot is not None and "slot_read=1" in f and 0 < len(has) < len(iids) and iids[:len(has)] == has:
             if log:
                 log.write(f"SLOTREAD {slot} {len(iids) - len(has)}\n"); log.flush()
@@ -679,6 +689,26 @@ class FakeEngineCase(unittest.TestCase):
 
 class BatchLegAccounting(FakeEngineCase):
     """The admission's DONE times one token; BDONE counts that token but times only the slot."""
+
+    def test_dynamic_slot_counts_its_own_restored_prefix(self):
+        self.start(2, more=("--dynamic-prefix-cache",))
+        self.engine._model_eos_ids = {257}  # the fake engine's EOS, distinct from the real model's default
+        out = self._two_at_once("short request")
+        for request, restored in (("a", 7), ("b", 23)):
+            status, reply = out[request]
+            self.assertEqual(status, "ok")
+            self.assertEqual(reply["usage"]["prompt_tokens_details"]["cached_tokens"], restored)
+        metrics = self.get("/metrics")
+        rows = {row["reused"]: row for row in metrics["requests"]}
+        self.assertEqual(set(rows), {7, 23})
+        for request, restored in (("a", 7), ("b", 23)):
+            prompt = out[request][1]["usage"]["prompt_tokens"]
+            self.assertEqual((rows[restored]["prompt_tokens"], rows[restored]["prompt_read"]),
+                             (prompt, prompt - restored))
+        self.assertEqual(metrics["totals"]["reused"], 30)
+        admissions = self.log.read_text().splitlines()
+        self.assertEqual([line.split()[0] for line in admissions], ["BGEN", "BGEN"])
+        self.assertEqual(admissions[1].split()[3], "1", "the second request entered while the first was active")
 
     def queued_chats(self, texts=("first", "second"), max_tokens=10, stop=None):
         replies, errors = {}, []

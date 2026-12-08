@@ -27,6 +27,8 @@
 
 namespace strata::core {
 
+struct SessionQsaResidency;
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
@@ -100,6 +102,9 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+
+    /// Owns the elastic CUDA mappings; QsaState remains a copyable view of their addresses.
+    std::shared_ptr<SessionQsaResidency> qsa_residency;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -109,13 +114,29 @@ struct SessionState {
 /// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model);
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
+///
+/// `borrow_rope` sizes a session whose QSA states all borrow another session's RoPE table (the batch slots: the
+/// table depends only on the context length, 64 MiB at 262K).
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool borrow_rope = false, bool elastic_qsa = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// `share_rope` (a state on the same device, built for at least `max_cells`) gives every QSA state its RoPE table
+/// instead of building one; size the carve with `borrow_rope = true` then.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
-/// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
-/// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr,
+                      bool elastic_qsa = false);
+/// Elastic QSA reserves stable addresses at init. Its CUDA arena excludes those payloads; sizing/init
+/// return 0 for unsupported geometry or layout. Map before using the resident window or indexed snapshots.
+/// `cells` is the extent actually needed (0 maps the minimum for warmup); mapping never shrinks it.
+/// Serialize residency changes with work on this session and call them outside stream capture.
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error);
+/// Quiesce GPU work, invalidate the resident routing and release both payloads without moving their addresses.
+/// Only discard idle state after saving its index (if needed); its authoritative host K/V is untouched.
+/// On a failed rollback or partial unmap the session is unusable until a successful unmap and restore/new state.
+/// Both operations are no-ops on a fixed session.
+bool session_unmap_qsa(SessionState& s, std::string& error);
+uint64_t session_qsa_mapped_bytes(const SessionState& s);
+/// After the last graph use and before freeing the arena: release elastic QSA and unregister owned RoPE tables.
 void session_release(SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.

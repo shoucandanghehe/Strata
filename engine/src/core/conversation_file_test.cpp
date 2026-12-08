@@ -190,6 +190,36 @@ int main() {
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
     }
+    {
+        SavedConversation flat;
+        flat.live.ids = {1, 2, 3, 4};
+        flat.kv.emplace_back();
+        flat.kv.front().k = {11, 12, 13, 21, 22, 23, 31, 32};
+        SavedConversation shared = flat;
+        auto backing = std::make_shared<std::array<uint8_t, 6>>(std::array<uint8_t, 6>{21, 22, 23, 11, 12, 13});
+        std::weak_ptr<const std::array<uint8_t, 6>> lifetime = backing;
+        auto& k = shared.kv.front().k;
+        k = {31, 32};
+        // Emulate pinned payload lifetime without requiring a GPU or a pool.
+        k.prepend_shared({backing, nullptr}, {backing->data() + 3, backing->data()}, 3);
+        backing.reset();
+        check(!lifetime.expired() && k.shared_size() == 6, "buffer pins its non-contiguous aliased prefix");
+        check(flat.spill_bytes() == flat.bytes() && shared.spill_bytes() == shared.bytes() + 6,
+              "only disk admission counts the six aliased payload bytes");
+        ConversationBuffer edited = k;
+        check(edited.visit(2, 5, [](uint8_t* p, size_t n, size_t) {
+                  std::memset(p, 0xff, n); return true;
+              }) && edited == ConversationBuffer{11, 12, 255, 255, 255, 255, 255, 32} &&
+              k == flat.kv.front().k && !edited.shared_size(), "mutable writes detach without changing the alias or tail");
+        size_t flat_size = 0, aliased_size = 0;
+        const auto flat_path = dir / "flat-prefix.bin", aliased_path = dir / "aliased-prefix.bin";
+        check(session_file_write(flat_path.string(), flat, id, flat_size, error) &&
+              session_file_write(aliased_path.string(), shared, id, aliased_size, error) &&
+              flat_size == aliased_size && slurp(flat_path) == slurp(aliased_path),
+              "an aliased prefix writes identical session-file bytes");
+        k = {};
+        check(lifetime.expired(), "releasing the final alias releases its owner");
+    }
     // writing twice produces the same bytes (deterministic format)
     {
         const fs::path again = dir / "again.bin";

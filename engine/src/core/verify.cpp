@@ -2951,7 +2951,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 8, grp);
                 if (!sidem) idx_snap(cs);
-                // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
+                // Distinct Q8 slot runs share one compact append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 if (batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
@@ -2964,14 +2964,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
                         const auto& sx = slot_ss(first).qsa_states[qi];
                         if (!ok || !sx.kv_int8 || sx.kv_q4 || sx.kv_hybrid) { ok = false; break; }
-                        for (int j = 0; j < groups.ng; ++j)
-                            if (groups.group[j].page_table == sx.page_table || groups.group[j].k_q == sx.k_q ||
-                                groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
-                                groups.group[j].v_scale == sx.v_scale ||
-                                (sx.host.k_q && groups.group[j].host.k_q == sx.host.k_q) ||
-                                (sx.host.v_q && groups.group[j].host.v_q == sx.host.v_q) ||
-                                (sx.host.k_scale && groups.group[j].host.k_scale == sx.host.k_scale) ||
-                                (sx.host.v_scale && groups.group[j].host.v_scale == sx.host.v_scale)) ok = false;
+                        for (int j = 0; j < groups.ng; ++j) {
+                            const auto& prev = groups.group[j];
+                            // Reservations make writes disjoint for slots with distinct device chunk tables,
+                            // even if the tables address the same pinned host pool.
+                            const bool separate_host_chunks = prev.host.chunk && sx.host.chunk && prev.host.chunk != sx.host.chunk;
+                            if (prev.page_table == sx.page_table || prev.k_q == sx.k_q || prev.v_q == sx.v_q ||
+                                prev.k_scale == sx.k_scale || prev.v_scale == sx.v_scale ||
+                                (!separate_host_chunks &&
+                                 ((sx.host.k_q && prev.host.k_q == sx.host.k_q) ||
+                                  (sx.host.v_q && prev.host.v_q == sx.host.v_q) ||
+                                  (sx.host.k_scale && prev.host.k_scale == sx.host.k_scale) ||
+                                  (sx.host.v_scale && prev.host.v_scale == sx.host.v_scale)))) ok = false;
+                        }
                         if (!ok) break;
                         auto& g = groups.group[groups.ng++];
                         g.k_q = sx.k_q; g.v_q = sx.v_q; g.k_scale = sx.k_scale; g.v_scale = sx.v_scale;

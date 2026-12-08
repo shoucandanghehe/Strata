@@ -228,6 +228,32 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
 - Slots are assigned so that consecutive requests land in different pipeline groups (`--batch-groups`).
 - A client that disconnects stops its slot (`BSTOP`); the others go on.
 
+### Admit text requests by KV capacity (experimental)
+
+Set `STRATA_SLOT_READ=1` and `STRATA_DYNAMIC_KV_SLOTS=1`. Use one CUDA GPU, DFlash2, all experts in video memory,
+`--batch 2` or more, `--kv-resident`, `--kv-pool-tokens`, and `--prompt-cache 0` for the cache-off path. Here
+`--batch` requests GPU execution slots. More text requests can take turns on those slots if the shared pool
+has room for their prompts and output limits. An ordinary request that reaches a full pool gets HTTP 503 with `Retry-After`.
+
+To reuse conversation prefixes in this mode, also set `STRATA_DYNAMIC_PREFIX_CACHE=1` and a positive
+`--prompt-cache`, `--conversation-cache-slots`, and `--conversation-cache-mib`. A later text request reads from
+the longest saved checkpoint that matches its prompt. Entries are parked in the existing RAM conversation
+cache; their pool cells go back to live requests when the turn ends. The target state is restored from the
+checkpoint, and DFlash2 builds its context from the new rows. API usage and the Monitor's completed requests
+report the restored token count.
+
+Set `STRATA_SLOT_CHUNK_PREFILL=1` with `--no-prefill-borrow` to read a lone text request in `--prefill` chunks
+directly into its assigned slot. The scheduler checks for new requests and cancellation between chunks. When
+another slot is active, prompts and replies use the same small mixed windows as before.
+
+To ask for high priority, send `"strata_priority": "high"` in the JSON request. At a window boundary the engine
+can pause a lower-priority request and return its KV blocks to the pool. The paused stream stays open. When space
+returns, the request starts again at its next token, keeping the tokens already sent. Image and logprobs requests
+run one at a time on the solo path.
+
+`GET /metrics` reports the pool's `free` cells, cells bound to GPU execution slots (`slots`), and cells held by
+requests waiting for their turn (`detached`).
+
 ### Long prompts that move from solo to a batch slot
 
 The handoff above needs prompt-cache state. With `--prompt-cache 0`, moving a long request from the solo path into

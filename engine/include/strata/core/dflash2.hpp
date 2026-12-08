@@ -70,6 +70,30 @@ public:
     bool clone_bind(const Dflash2Drafter& parent, std::string& err);    ///< after the parent's bind: the shared head, embedding and the draft logits
     /// Copy another drafter's context (ring, tags, token history, epoch) exactly: a request that moves between the solo session and a batch slot.  Same card.
     bool copy_state_from(Dflash2Drafter& src, std::string& err);
+
+    /// Host-only, exact committed state. The pack owner must outlive the image and all clones using it.
+    class RuntimeImage {
+    public:
+        RuntimeImage();
+        ~RuntimeImage();
+        RuntimeImage(RuntimeImage&&) noexcept;
+        RuntimeImage& operator=(RuntimeImage&&) noexcept;
+        explicit operator bool() const { return state_ != nullptr; }
+
+    private:
+        friend class Dflash2Drafter;
+        struct State;
+        std::unique_ptr<State> state_;
+    };
+    /// Snapshot after draft_finish and after the caller has completed any writes to deferred taps.
+    /// Waits for any context_async update. Save leaves the source live and replaces the image only on success.
+    bool save_runtime(RuntimeImage& image, std::string& err);
+    /// Same live shared pack, ring format and ring-log setting. Consumes the image on success; no graph or buffer rebinding.
+    /// On a device transfer error the destination is unusable until restored successfully.
+    bool restore_runtime(RuntimeImage& image, std::string& err);
+    /// Approximate host bytes for the live snapshot, counting shared log chunks in full but excluding
+    /// allocator overhead and log chunks from a context_async update not yet flushed.
+    uint64_t runtime_image_bytes() const;
     /// A fixed device buffer [kRows][taps][n_embd] on this drafter's card: where a layer split's stages land their taps (Verifier::gather_taps) and the
     /// graphs are captured on it.  Allocated at load.
     float* landing() const { return landing_; }
@@ -78,8 +102,10 @@ public:
     int64_t ring_hi() const { return ring_hi_; }
 
     /// DEFERRED CONTEXT (batch slots): a round with no spare window rows needs no draft, so a slot's drafter skips its forward work for that round.  The committed
-    /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, allocated at the first deferral); catch_up replays
+    /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run); catch_up replays
     /// them through context() (the same kernels, in order, so the ring ends up as if every row had been taken at once) when spare rows return.
+    /// Allocate the deferred context before the first request when mixed-layout warm-up is enabled.
+    bool prepare_deferred_rows(std::string& err);
     /// defer_rows returns where to write `n` rows of taps for positions pos0 ... (a position that does not follow the held run starts a new one); the caller
     /// fills them (and waits for the copy) before the next catch_up.
     float* defer_rows(int64_t pos0, int n, std::string& err);
@@ -184,6 +210,9 @@ private:
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
+    size_t ring_plane_bytes() const { return (size_t) kRing * NKV_ * HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float)); }
+    bool transfer_runtime_ring(RuntimeImage::State& state, cudaMemcpyKind kind, std::string& err);
+    void transfer_runtime_deferred(RuntimeImage::State& state, bool restore);
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);

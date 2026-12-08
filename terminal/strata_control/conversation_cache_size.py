@@ -61,9 +61,8 @@ def model_mib(args: list) -> float:
 
 
 def wanted(args: list) -> bool:
-    """False when the person set the cache themselves or turned conversation parking off (`--conversation-cache-mib`, `--prompt-cache 0`,
-    `--conversation-cache-slots 0`): such a start is not touched."""
-    if "--conversation-cache-mib" in args:
+    """False when the person set a cache budget or turned conversation parking off."""
+    if "--conversation-cache-mib" in args or "--host-cache-mib" in args:
         return False
     for flag in ("--prompt-cache", "--conversation-cache-slots"):
         value = _value(args, flag)

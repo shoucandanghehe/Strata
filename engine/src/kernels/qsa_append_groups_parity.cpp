@@ -1,4 +1,4 @@
-// Compare grouped append with serial slot appends, including mapped host KV and missing pages.
+// Compare grouped append with serial slot appends, including mapped host KV, shared chunks and missing pages.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include <cuda_runtime.h>
@@ -41,11 +41,22 @@ int main() {
     const int width = int(s.n_head_kv * s.head_dim), ngroups = int(s.head_dim / k::KV_Q8_GROUP);
     const size_t qn = 16 * s.n_head_kv * s.head_dim, sn = 16 * s.n_head_kv * ngroups;
     cudaStream_t stream; ck(cudaStreamCreate(&stream));
-    for (int scenario = 0; scenario < 2; ++scenario) {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        const bool shared_host = scenario == 2;
         const int mixed[] = {4, 3, 5, 1, 3};
         const int count = scenario == 0 ? 16 : 5;
         Slot* ref[16]; Slot* got[16];
         for (int i = 0; i < count; ++i) { ref[i] = new Slot(qn, sn); got[i] = new Slot(qn, sn); }
+        Mapped<int8_t> pooled_k(shared_host ? count * qn : 1), pooled_v(shared_host ? count * qn : 1);
+        Mapped<uint16_t> pooled_ks(shared_host ? count * sn : 1), pooled_vs(shared_host ? count * sn : 1);
+        int32_t* chunks[16]{};
+        if (shared_host)
+            for (int i = 0; i < count; ++i) {
+                // Two pages per chunk; interleave physically distinct chunks of each slot in the same host pool.
+                chunks[i] = managed<int32_t>(2);
+                chunks[i][0] = count - 1 - i;
+                chunks[i][1] = 2 * count - 1 - i;
+            }
         float* kc = managed<float>(16 * width); float* vc = managed<float>(16 * width);
         float* raw = managed<float>(16 * 128); float* gamma = managed<float>(128);
         int32_t* step = managed<int32_t>(16 * k::kStepCount);
@@ -65,7 +76,7 @@ int main() {
             int first = 0;
             for (int i = 0; i < count; ++i) {
                 const int n = scenario == 0 ? 1 : mixed[i];
-                const bool mirror = (i % 2) != 0;
+                const bool mirror = shared_host || (i % 2) != 0;
                 auto rh = ref[i]->host();
                 for (int j = 0; j < n; ++j) {
                     const int row = first + j;
@@ -77,6 +88,11 @@ int main() {
                 auto& g = kg.group[kg.ng++];
                 g.k_q=got[i]->kq; g.v_q=got[i]->vq; g.k_scale=got[i]->ks; g.v_scale=got[i]->vs; g.page_table=got[i]->table;
                 g.host=mirror ? got[i]->host() : k::KvHostPools{}; g.first=first; g.ntok=n;
+                if (shared_host) {
+                    g.host.k_q = pooled_k.dev; g.host.v_q = pooled_v.dev;
+                    g.host.k_scale = pooled_ks.dev; g.host.v_scale = pooled_vs.dev;
+                    g.host.chunk = chunks[i]; g.host.chunk_shift = 1;
+                }
                 auto& x = ig.group[ig.ng++]; x.buffers=got[i]->idx; x.max_cells=16; x.first=first; x.ntok=n;
                 first += n;
             }
@@ -92,8 +108,20 @@ int main() {
             ck(cudaStreamSynchronize(stream));
             if (exec) ck(cudaGraphExecDestroy(exec));
             if (graph) ck(cudaGraphDestroy(graph));
-            for (int i = 0; i < count; ++i) if (!compare(*ref[i], *got[i], qn, sn, (i % 2) != 0)) {
-                std::fprintf(stderr, "mismatch scenario=%d round=%d slot=%d\n", scenario, round, i); return 1;
+            for (int i = 0; i < count; ++i) {
+                bool equal = compare(*ref[i], *got[i], qn, sn, !shared_host && (i % 2) != 0);
+                if (shared_host)
+                    for (int c = 0; c < 2; ++c) {
+                        const size_t q = c * qn / 2, pq = chunks[i][c] * qn / 2;
+                        const size_t z = c * sn / 2, pz = chunks[i][c] * sn / 2;
+                        equal = equal && same(ref[i]->hk.host + q, pooled_k.host + pq, qn / 2) &&
+                            same(ref[i]->hv.host + q, pooled_v.host + pq, qn / 2) &&
+                            same(ref[i]->hks.host + z, pooled_ks.host + pz, sn) &&
+                            same(ref[i]->hvs.host + z, pooled_vs.host + pz, sn);
+                    }
+                if (!equal) {
+                    std::fprintf(stderr, "mismatch scenario=%d round=%d slot=%d\n", scenario, round, i); return 1;
+                }
             }
         }
     }
