@@ -1373,7 +1373,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 //   sm_120 (RTX 5090, BW-6a, STRATA_Q80_ROWS1=1, opt-in): every shape the one-row kernel exists for (n_in / 32 >= 4 blocks per
 //     iteration); the gains are in the 2-6 column table of q8_gemv_bench (phaseA-tests/bw/RESULTS-BW-C.md).
 // Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
-int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per device
+int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 4 = sm_89, 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -1389,6 +1389,8 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per devic
             c = 2;
         else if (major == 12 && minor == 0)
             c = 3;
+        else if (major == 8 && minor == 9)
+            c = 4;
 #endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
@@ -1730,6 +1732,71 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
         return true;
     }
 }
+
+// Reuse each activation load across two Q8_0 rows while keeping the per-row reduction order.
+template<int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP)
+__global__ void q8_0_hoisted_rows_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int bpr = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    float tmp[NCOLS][ROWS] = {};
+    for (int kbx = tid / 4; kbx < bpr; kbx += 32) {
+        int xu0[NCOLS], xu1[NCOLS];
+        float xd[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * bpr + kbx;
+            const int* qp = reinterpret_cast<const int*>(xb->qs) + kqs;
+            xu0[j] = qp[0];
+            xu1[j] = qp[1];
+            xd[j] = __low2float(xb->ds);
+        }
+        int wv0[ROWS], wv1[ROWS];
+        float wd[ROWS];
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const Q80Block* wb = w + std::size_t(row0 + i) * bpr + kbx;
+                wv0[i] = load_int_b2(wb->qs, kqs);
+                wv1[i] = load_int_b2(wb->qs, kqs + 1);
+                wd[i] = __half2float(wb->d);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    int s = STRATA_DP4A(wv0[i], xu0[j], 0);
+                    s = STRATA_DP4A(wv1[i], xu1[j], s);
+                    tmp[j][i] += wd[i] * xd[j] * float(s);
+                }
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
 #endif
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1738,6 +1805,12 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && (NCOLS == 3 || NCOLS == 4 || NCOLS == 6)) {
+        if (n_in == 512 && n_out == 2048 && g_multi_exact && !s26_tsum_on() && dev_class() == 4) {
+            q8_0_hoisted_rows_kernel<NCOLS, 2><<<unsigned(n_out / 2), dim3(WARP, WARPS), 0, s>>>(w, x, y, n_in, n_out);
+            return;
+        }
+    }
 #endif
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
