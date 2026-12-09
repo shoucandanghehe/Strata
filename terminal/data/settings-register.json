@@ -8641,7 +8641,7 @@
   },
   {
    "name": "STRATA_DMTP_COST_GATE",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/program/generate.cpp", "line": 5980, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "flag",
    "default_state": "off",
@@ -8660,7 +8660,7 @@
   },
   {
    "name": "STRATA_DMTP_DRAFT_WINDOW",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/kernels/cuda/qwen4_dmtp.cu", "line": 811, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "int",
    "default_state": null,
@@ -8679,7 +8679,7 @@
   },
   {
    "name": "STRATA_DMTP_OVERLAP",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/program/generate.cpp", "line": 5975, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "flag",
    "default_state": "off",
@@ -8698,7 +8698,7 @@
   },
   {
    "name": "STRATA_DMTP_SHARED_HEAD",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/program/generate.cpp", "line": 5973, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "flag",
    "default_state": "off",
@@ -8717,7 +8717,7 @@
   },
   {
    "name": "STRATA_DMTP_TAIL_CONF",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/program/generate.cpp", "line": 5982, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "float",
    "default_state": null,
@@ -8736,7 +8736,7 @@
   },
   {
    "name": "STRATA_DMTP_TAIL_DIAG",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/program/generate.cpp", "line": 5977, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "flag",
    "default_state": "off",
@@ -64334,7 +64334,7 @@
   },
   {
    "name": "STRATA_QWEN4_DMTP_PACK",
-   "backends": ["cuda-hip"],
+   "backends": ["cuda"],
    "reads": [{"file": "engine/src/program/generate.cpp", "line": 5970, "backend": "cuda-hip", "fn": "getenv"}],
    "parse": "string",
    "default_state": "off",
