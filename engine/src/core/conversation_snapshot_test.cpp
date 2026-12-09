@@ -777,7 +777,7 @@ void shared_snapshots() {
         };
         SavedConversation direct;
         const int32_t first_chunk = b.state.host.chunk_host[0], second_chunk = b.state.host.chunk_host[1];
-        check(session_file_read(file, id, direct, bytes, err) && !direct.kv.empty() &&
+        check(session_file_read(file, id, direct, bytes, err, limits) && !direct.kv.empty() &&
               direct.kv.front().k.shared_size() == flat.k.size(),
               "load disk K/V straight into the private non-contiguous target");
         check(!direct.kv.empty() && conversation_kv_restore_prefix(direct.kv.front(), b.state, b.g, captured, branch, true, err) &&
