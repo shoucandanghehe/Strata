@@ -320,6 +320,10 @@ public:
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
+    /// Single-device decode: use the solo graph with the slot's state, then commit its accepted prefix there.
+    bool run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user,
+                       int32_t* out, std::string& err);
+    bool commit_solo_slot(int slot, int n_keep, std::string& err);
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -799,6 +803,7 @@ private:
     // scores; see run()); without it only [0] is ever captured
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
+    SessionState* solo_graph_session_ = nullptr;   ///< the device addresses captured by the solo window and commit graphs
     const strata::spec::TreePlan* active_tree_ = nullptr;
     bool tree_rec_ = false;
     bool tree_seq_gdn_ = false;

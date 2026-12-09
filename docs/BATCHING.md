@@ -246,6 +246,9 @@ Set `STRATA_SLOT_CHUNK_PREFILL=1` with `--no-prefill-borrow` to read a lone text
 directly into its assigned slot. The scheduler checks for new requests and cancellation between chunks. When
 another slot is active, prompts and replies use the same small mixed windows as before.
 
+Set `STRATA_BATCH_SOLO_VERIFY=1` to try the single-sequence CUDA graph while one slot is generating. The request
+keeps its assigned slot and prefix cache. Prompt reading and multiple active slots keep using the batch graph.
+
 To ask for high priority, send `"strata_priority": "high"` in the JSON request. At a window boundary the engine
 can pause a lower-priority request and return its KV blocks to the pool. The paused stream stays open. When space
 returns, the request starts again at its next token, keeping the tokens already sent. Image and logprobs requests

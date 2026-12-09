@@ -17384,6 +17384,12 @@ int main(int argc, char** argv) {
                                       batch_df2 && stages.empty() && o.peer_device < 0 &&
                                       all_experts_resident && (o.prompt_cache == 0 || dynamic_prefix_requested);
         const bool dynamic_pool = slot_read_serial && dynamic_requested;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        const bool batch_solo_verify = dynamic_pool &&
+            strata::program::batch_groups::switch_on(std::getenv("STRATA_BATCH_SOLO_VERIFY"));
+#else
+        const bool batch_solo_verify = false;
+#endif
         const bool dynamic_prefix_cache = dynamic_pool && dynamic_prefix_requested && conversations.enabled();
         if (o.kv_share_prefix && !dynamic_prefix_cache) {
             std::fprintf(stderr, "strata generate: --kv-share-prefix needs CUDA dynamic slots and dynamic prefix caching\n");
@@ -18210,6 +18216,7 @@ int main(int argc, char** argv) {
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_solo_windows = 0;
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -19326,8 +19333,12 @@ int main(int argc, char** argv) {
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
+            const bool solo_verify = batch_solo_verify && nact_all == 1 && !in_prompt_read && !bs[(size_t) active[0]].rd_on;
             const Clock::time_point w0 = Clock::now();
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+            const bool ran = solo_verify
+                ? ver.run_solo_slot(active[0], S, tok, pos[0], win_pool_fn, win_pool_user, outb, err)
+                : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
+            if (!ran || drive.d.failed) {
                 if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
                     batch_df2_win_cap = S - 1;
                     std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
@@ -19382,19 +19393,22 @@ int main(int argc, char** argv) {
                 return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
-            const bool async_commit_active = batch_mtp && batch_async_commit;
-            if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
-                                      : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
+            const bool async_commit_active = solo_verify || (batch_mtp && batch_async_commit);
+            if (!(solo_verify ? ver.commit_solo_slot(active[0], keep[active[0]], err)
+                              : async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
+                                                    : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
             struct BatchCommitGuard {
                 strata::core::Verifier& v;
+                bool solo;
                 bool pending;
+                bool wait(std::string& err) { return solo ? v.wait_commit(err) : v.commit_slot_prefixes_wait(err); }
                 ~BatchCommitGuard() {
-                    if (pending) { std::string ign; (void) v.commit_slot_prefixes_wait(ign); }
+                    if (pending) { std::string ign; (void) wait(ign); }
                 }
-            } batch_commit_guard{ver, async_commit_active};
+            } batch_commit_guard{ver, solo_verify, async_commit_active};
             if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
                     auto& p = bslot_ss[k][b]->ple_prev;
@@ -19406,6 +19420,7 @@ int main(int argc, char** argv) {
             bt_run += msd(w0, w1);
             bt_commit += msd(w1, w2);
             ++bt_windows;
+            bt_solo_windows += solo_verify;
             ++co_windows;
             int prompt_rows = 0;
             for (int a = 0; a < A; ++a) {
@@ -19661,7 +19676,7 @@ int main(int argc, char** argv) {
             bt_emit += msd(w2, w3);
             if (batch_commit_guard.pending) {
                 batch_commit_guard.pending = false;
-                if (!ver.commit_slot_prefixes_wait(err)) {
+                if (!batch_commit_guard.wait(err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
                 }
@@ -19736,6 +19751,9 @@ int main(int argc, char** argv) {
                              (drive.d.pcie_experts - bt_pcie0) / (w * L), e_vram / w, 100.0 * e_vram / e_all, e_pcie / w,
                              100.0 * e_pcie / e_all, e_cpu / w, 100.0 * e_cpu / e_all, adapt_txt,
                              1000.0 * bt_rows / std::max(wall, 1e-9), wall);
+                if (batch_solo_verify)
+                    std::fprintf(stderr, "strata batch: solo verify: %lld of %lld windows\n",
+                                 (long long) bt_solo_windows, (long long) bt_windows);
                 for (size_t k = 0; k <= stages.size(); ++k) {
                     const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
@@ -19755,6 +19773,7 @@ int main(int argc, char** argv) {
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+                bt_solo_windows = 0;
             }
             return true;
         };

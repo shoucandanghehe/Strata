@@ -4228,6 +4228,27 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    if (solo_graph_session_ != ss_) {
+        // The solo kernels capture this session's addresses. Batch graphs are independently keyed by slot.
+        if (solo_graph_session_ != nullptr) {
+            if (!wait_commit(err)) return false;
+            for (auto* table : {&exec_, &exec_nr_})
+                for (auto& row : *table)
+                    for (auto& ex : row)
+                        if (ex != nullptr) { cudaGraphExecDestroy(ex); ex = nullptr; }
+            for (auto* table : {&exec_tree_, &exec_tree_nr_})
+                for (auto& row : *table)
+                    for (auto& ex : row)
+                        if (ex != nullptr) { cudaGraphExecDestroy(ex); ex = nullptr; }
+            std::memset(launched_, 0, sizeof launched_);
+            std::memset(launched_nr_, 0, sizeof launched_nr_);
+            std::memset(launched_tree_, 0, sizeof launched_tree_);
+            std::memset(launched_tree_nr_, 0, sizeof launched_tree_nr_);
+            if (commit_exec_ != nullptr) { cudaGraphExecDestroy(commit_exec_); commit_exec_ = nullptr; }
+            if (commit_tree_exec_ != nullptr) { cudaGraphExecDestroy(commit_tree_exec_); commit_tree_exec_ = nullptr; }
+        }
+        solo_graph_session_ = ss_;
+    }
     const auto cap_t0 = std::chrono::steady_clock::now();
     const bool is_tree = active_tree_ != nullptr;
     cudaGraphExec_t& exec_t = is_tree
@@ -6821,6 +6842,38 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = t;
     return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
+}
+
+bool Verifier::run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+                             void* user, int32_t* out, std::string& err) {
+    SessionState* const main = ss_;
+    const auto sampling = sampling_;
+    const int32_t* const history = hist_d_;
+    ss_ = slots_[(size_t) slot];
+    // Keep BGEN's row sampler, including its per-slot bias, penalty tail and position-based seed.
+    sampling_.greedy = true;
+    sampling_.logit_bias = nullptr;
+    hist_d_ = nullptr;
+    const bool ok = run(T, tokens, pos0, pool, user, out, err);
+    hist_d_ = history;
+    sampling_ = sampling;
+    ss_ = main;
+    if (!ok) return false;
+    for (int t = 0; t < T; ++t) {
+        last_rows_[t] = slot;
+        last_pos_b_[t] = pos0 + t;
+    }
+    if (!sample_rows(T, err)) return false;
+    for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    return true;
+}
+
+bool Verifier::commit_solo_slot(int slot, int n_keep, std::string& err) {
+    SessionState* const main = ss_;
+    ss_ = slots_[(size_t) slot];
+    const bool ok = commit(n_keep, err);
+    ss_ = main;
+    return ok;
 }
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
