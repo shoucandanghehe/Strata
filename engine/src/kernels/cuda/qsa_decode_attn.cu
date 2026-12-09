@@ -21,6 +21,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -649,7 +650,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool PREFETCH_V16 = false>
 __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ step, int n_kv_heads,
@@ -776,6 +777,20 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         fold_cell<G>(acc, spt[c], v);
     };
     int c = 0;
+    if constexpr (PREFETCH_V16) {
+        for (; c + 16 <= n_here; c += 16) {
+            long long rows[16];
+            long long any = 0;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) { rows[j] = srow[c + j]; any |= rows[j]; }
+            if (any < 0) break;
+            float values[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) values[j] = load_v1<KV_MODE>(p, rows[j], t);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) fold(c + j, values[j]);
+        }
+    }
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
     for (; c + 4 <= n_here; c += 4) {
@@ -808,6 +823,46 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
                                               n_chunks, cap, scratch_stride);
 }
+
+#if !defined(__HIPCC__)
+// Keep the Ampere-only register-heavy variant out of all other device images.
+__global__ void __launch_bounds__(THREADS) attn_chunk_int8_sm86_prefetch_kernel(const float* __restrict__ q, QsaAttnPools p,
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap,
+    long long scratch_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(STRATA_KV_FP8)
+    p.fp8 = false;   // The launcher accepts INT8 pools, so loads can omit FP8 conversion.
+#endif
+    attn_chunk_pre75_body<1, 8, false, true>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                           n_chunks, cap, scratch_stride);
+#endif
+}
+
+bool attn_int8_sm86_prefetch_on() {
+    static const bool requested = [] {
+        const char* v = std::getenv("STRATA_ATTN_PF");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!requested) return false;
+    static std::atomic<int8_t> supported[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    const int8_t cached = supported[dev].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 1;
+    int major = 0, minor = 0;
+    cudaFuncAttributes attr{};
+    // A lower-target PTX image JIT'd on sm86 reports binary version 86 but has an empty body.
+    const bool yes = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                     major == 8 && minor == 6 &&
+                     cudaFuncGetAttributes(&attr, attn_chunk_int8_sm86_prefetch_kernel) == cudaSuccess &&
+                     attr.binaryVersion == 86 && attr.ptxVersion == 86;
+    if (!yes) (void) cudaGetLastError();
+    supported[dev].store(yes ? 1 : -1, std::memory_order_relaxed);
+    return yes;
+}
+#endif
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
 // with the exact pre75 arithmetic and accumulation order (bitwise identical to per-query attn_chunk_kernel_pre75).
@@ -1193,6 +1248,12 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else
+#endif
+#if !defined(__HIPCC__)
+    if (kernel < 0 && pre && kv_mode == 1 && !qsa_pools_fp8(pools) && n_q <= 16 && attn_int8_sm86_prefetch_on())
+        launch_pdl(attn_chunk_int8_sm86_prefetch_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps,
+                   (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
 #endif
     if (kv_mode == 3)
