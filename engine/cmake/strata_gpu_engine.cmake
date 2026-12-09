@@ -112,6 +112,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # NVCC split compilation leaves per-thread arrays on the stack in these decode kernels on sm_86.
     set_property(SOURCE src/kernels/cuda/qsa_decode_attn.cu APPEND PROPERTY COMPILE_OPTIONS "--split-compile=1")
   endif()
+  option(STRATA_QWEN4_SM86_TUNE "Use the measured sm_86 Qwen4 decode kernels" OFF)
+  if(STRATA_QWEN4_SM86_TUNE)
+    if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906 OR NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+       OR STRATA_GEOMETRY_FILE OR NOT STRATA_GEOMETRY STREQUAL "q4_lite"
+       OR NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^86(-real|-virtual)?$")
+      message(FATAL_ERROR "STRATA_QWEN4_SM86_TUNE requires an NVIDIA CUDA q4_lite build targeting sm_86")
+    endif()
+    set_property(SOURCE src/kernels/cuda/native_mmvq.cu src/kernels/cuda/dflash2.cu
+                 APPEND PROPERTY COMPILE_DEFINITIONS STRATA_QWEN4_SM86_TUNE=1)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3)
+      set_property(SOURCE src/kernels/cuda/dflash2.cu APPEND PROPERTY COMPILE_OPTIONS "--split-compile=1")
+    endif()
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp

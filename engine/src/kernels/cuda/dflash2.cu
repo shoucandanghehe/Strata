@@ -8,6 +8,9 @@
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
+#if defined(STRATA_QWEN4_SM86_TUNE)
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -2152,7 +2155,7 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r) (measured bitwise winners across all 16 Qwen4 & Flash-Next shapes on sm_120).  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
-static int df2_q4_auto(int rows) {
+static int df2_q4_auto(int rows, int n_in, int ncols) {
 #if defined(STRATA_USE_HIP)
     static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
     int dev = 0;
@@ -2165,17 +2168,38 @@ static int df2_q4_auto(int rows) {
     if (rdna34) return rows <= 640 ? 31 : 26;
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
+    if (!df2_current_dev(dev)) return 17;
+    if (df2_dev_is_sm120(dev)) {
         // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
         // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
         return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
     }
+#if defined(STRATA_QWEN4_SM86_TUNE)
+    static strata::core::PerDeviceFlag<> sm86_dev;
+    if ((ncols == 7 || ncols == 8) && strata::core::q4_opt_enabled() &&
+        sm86_dev.get(dev, [](int d) {
+            int maj = 0, mnr = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            return maj == 8 && mnr == 6;
+        })) {
+        // The Qwen4 Q4_0 pack's measured shapes on RTX 3080.
+        if (n_in == 2048 && rows == 12288) return 41;
+        if (rows == 2048 && (n_in == 6144 || n_in == 10240 || (n_in == 2048 && ncols == 8))) return 24;
+        if (n_in == 2048 && rows == 2560) return 26;
+    }
+#endif
 #endif
     (void) rows;
+    (void) n_in;
+    (void) ncols;
     return 17;
 }
 #ifndef DF2_Q4_AUTO
-#define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
+#define DF2_Q4_AUTO(rows, n_in, ncols) df2_q4_auto(rows, n_in, ncols)
 #endif
 
 // The Q8_0 variant by matrix size (rows = all the launch's output rows).  On sm_120 (RTX 50 / RTX PRO Blackwell,
@@ -2260,7 +2284,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
-        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows, n_in, ncols);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: launch_pdl(gemm4_rows_kernel<W, R, U>, dim3((rows / 8) * (8 / R) / W), dim3(W * 32), 0, st, segs, xqp, xd, n_in, ncols); break;
         switch (v4) {
             DF2_ROWS4_CASE(10, 4, 4, 2)

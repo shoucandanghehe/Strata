@@ -1338,6 +1338,16 @@ of up to 16 rows. The selected cells and accumulation order stay the same. The s
 NVIDIA source builds disable NVCC split compilation for `qsa_decode_attn.cu`: on an RTX 3080 with CUDA 13.3 it
 increased stack traffic and slowed this attention path. Other files can still build in parallel.
 
+For Qwen4 on an RTX 3080, add `-DSTRATA_QWEN4_SM86_TUNE=ON` to an NVIDIA CUDA source build with
+`-DSTRATA_GEOMETRY=q4_lite -DCMAKE_CUDA_ARCHITECTURES=86`. This selects faster interleaved dense projections,
+the shared expert's Q8_0 down projection, and Q4_0 DFlash2 kernels for seven or eight draft columns.
+It uses the same weights, activation quantization and KV format. NVCC uses whole-file optimization for the
+DFlash2 source file. The build option defaults to off.
+On a 20 GiB RTX 3080 with CUDA 13.3, Qwen4 GSQ-RCO IQ3_XXS, a Q4_0 draft, and INT8 KV,
+the median pure decode rate went from 250.3 to 268.4 tokens/s (three runs each, 32,768 prompt tokens,
+2,048 output tokens, identical output, 1M context with two slots). Both builds ran with
+`STRATA_ATTN_PF=1`; the tuned build also used `STRATA_GDN_BV8=2` and `STRATA_GDN_W64_PIPE=1`.
+
 `STRATA_DEQUANT_WIDE` (wide dequantization of Q4_K, Q5_K, Q6_K and IQ4_XS for the prompt's dense weights) is on by default on
 sm_86 and sm_61, bit-exact. `STRATA_DEQUANT_WIDE=0` turns it off.
 

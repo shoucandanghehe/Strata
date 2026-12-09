@@ -37,6 +37,9 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#if defined(STRATA_QWEN4_SM86_TUNE)
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -1797,6 +1800,53 @@ __global__ void q8_0_hoisted_rows_kernel(const Q80Block* __restrict__ w, const Q
         }
     }
 }
+
+#if defined(STRATA_QWEN4_SM86_TUNE)
+// At K=512, only the first two warps have products. Accumulate them in their original order in one warp.
+template<int NCOLS, int ROWS>
+__global__ void q8_0_hoisted_k512_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y) {
+    constexpr int kBlocks = 16, kOut = 2048;
+    const int lane = threadIdx.x, kqs = 2 * (lane & 3);
+    const int row0 = ROWS * (WARPS * int(blockIdx.x) + int(threadIdx.y));
+    float sum[NCOLS][ROWS] = {};
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const int block = (lane >> 2) + 8 * part;
+        int x0[NCOLS], x1[NCOLS];
+        float xd[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block& b = x[j * kBlocks + block];
+            const int* q = reinterpret_cast<const int*>(b.qs);
+            x0[j] = q[kqs];
+            x1[j] = q[kqs + 1];
+            xd[j] = __low2float(b.ds);
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const Q80Block& b = w[(row0 + r) * kBlocks + block];
+            const int w0 = load_int_b2(b.qs, kqs);
+            const int w1 = load_int_b2(b.qs, kqs + 1);
+            const float wd = __half2float(b.d);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const int dot = STRATA_DP4A(w1, x1[j], STRATA_DP4A(w0, x0[j], 0));
+                sum[j][r] = __fadd_rn(sum[j][r], __fmaf_rn(wd * xd[j], float(dot), 0.0f));
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float v = warp_sum(__fadd_rn(__fadd_rn(sum[j][r], 0.0f), 0.0f));
+            if (lane == r) y[j * kOut + row0 + r] = v;
+        }
+}
+
+int il_cc();
+#endif
 #endif
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1804,6 +1854,15 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
+#if defined(STRATA_QWEN4_SM86_TUNE)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 3 && NCOLS <= 8) {
+        if (n_in == 512 && n_out == 2048 && g_multi_exact && !s26_tsum_on() && strata::core::q4_opt_enabled() && il_cc() == 86) {
+            constexpr int rows = NCOLS == 4 || NCOLS == 7 ? 1 : 2;
+            q8_0_hoisted_k512_kernel<NCOLS, rows><<<2048 / (rows * WARPS), dim3(WARP, WARPS), 0, s>>>(w, x, y);
+            return;
+        }
+    }
+#endif
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && (NCOLS == 3 || NCOLS == 4 || NCOLS == 6)) {
         if (n_in == 512 && n_out == 2048 && g_multi_exact && !s26_tsum_on() && dev_class() == 4) {
@@ -2483,6 +2542,9 @@ int il_pf_env() {
     return env;
 }
 int il_pf_table(int type, int ncols, int n_out);   // per-arch table below: pf << 4 | rows, 0 = today's kernel and table
+#if defined(STRATA_QWEN4_SM86_TUNE)
+int il_pf_qwen4_sm86(int type, int ncols, int n_out);
+#endif
 bool il_pf_default_on(int type, int ncols);
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that variant
 // for every type and shape; unset takes the card's default table where enabled), and with the table its rows a warp
@@ -2492,6 +2554,11 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
     const int env = il_pf_env();
     if (env >= 0) {
         if (env != 1) return env;
+#if defined(STRATA_QWEN4_SM86_TUNE)
+    } else if (const int tuned = il_pf_qwen4_sm86(type, ncols, n_out); tuned != 0) {
+        *rows = tuned & 15;
+        return tuned >> 4;
+#endif
     } else if (!il_pf_default_on(type, ncols)) {
         return 0;
     }
@@ -4331,7 +4398,41 @@ int il_cc() {
     }
     return cc[dev];
 }
-int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
+#if defined(STRATA_QWEN4_SM86_TUNE)
+int il_pf_qwen4_sm86(int type, int ncols, int n_out) {
+    if (ncols < 2 || ncols > 8 || !strata::core::q4_opt_enabled() || il_cc() != 86) return 0;
+    for (const IlEnvRow& row : il_env_rows())
+        if (row.type == type && row.ncols == ncols) return 0;
+    // RTX 3080 Qwen4 projections by output width. Cell: load variant << 4 | rows per warp, at T=2..8.
+    struct Choice { int type; int n_out; uint8_t widths[7]; };
+    static constexpr Choice choices[] = {
+        {14, 106299, {0, 0, 0, 0, 0, 0x02, 0}},
+        {14, 248320, {0x41, 0x32, 0x32, 0x32, 0x32, 0x02, 0x02}},
+        {13, 4096,   {0x41, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02}},
+        {13, 8192,   {0x41, 0,    0x02, 0x02, 0x02, 0x02, 0x02}},
+        {13, 2048,   {0x31, 0x02, 0x02, 0x02, 0,    0,    0x01}},
+        {12, 4096,   {0,    0,    0x02, 0x32, 0x62, 0x02, 0x02}},
+        {12, 8192,   {0x04, 0,    0,    0x02, 0x62, 0x02, 0x02}},
+        {12, 2048,   {0,    0x62, 0x02, 0x02, 0x62, 0,    0x02}},
+        {23, 4096,   {0x41, 0x41, 0x41, 0x02, 0x02, 0x02, 0x01}},
+        {23, 8192,   {0x32, 0x41, 0,    0x02, 0x02, 0x02, 0x01}},
+        {23, 2048,   {0x31, 0,    0x62, 0,    0,    0,    0x02}},
+        {14, 2048,   {0x61, 0,    0x31, 0x62, 0x32, 0x02, 0x31}},
+    };
+    for (const auto& c : choices)
+        if (c.type == type && c.n_out == n_out) return c.widths[ncols - 2];
+    return 0;
+}
+#endif
+
+int il_rows(int type, int ncols, int n_out) {
+#if defined(STRATA_QWEN4_SM86_TUNE)
+    if (il_pf_env() < 0) {
+        if (const int tuned = il_pf_qwen4_sm86(type, ncols, n_out); tuned != 0) return tuned & 15;
+    }
+#endif
+    return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out);
+}
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
     if ((cc != 80 && cc != 70 && cc != 1201) || ncols < 2 || ncols > 8) return 0;
