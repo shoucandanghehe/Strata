@@ -393,6 +393,12 @@ that reads this line must accept `ms/window = adapt wait` for a serial run.
 When the start stops with "the draft head does not fit" (a 12 GB card with a long context), the engine says how much it needs
 and which smaller subset fits. Setup suggests `--draft-vocab en` on cards under 14 GB and does not set it.
 
+**Qwen4 dMTP (experimental).** In a single-GPU CUDA `q4_lite` build, set `STRATA_QWEN4_DMTP_PACK` to a
+Qwen4 dMTP pack made by `terminal/tools/dflash2_pack.py`. Use `--serve --draft mtp --mtp PACK --spec 8
+--lookup-max-t 0 --batch 0`, where `PACK` is the target model's native MTP pack. The native MTP layer proposes
+the first token and dMTP fills the tail. This path accepts greedy text requests, uses a cold prompt read, and
+runs with the prompt cache off. Other draft modes keep their existing defaults.
+
 **Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
 same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
 differ. `STRATA_IQ_MT_MIN=1` uses the multi-token kernels for every group, so the answer no longer depends on drafting (IQ3_S

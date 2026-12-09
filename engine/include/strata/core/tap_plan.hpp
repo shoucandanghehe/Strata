@@ -21,7 +21,7 @@
 
 namespace strata::core::tap_plan {
 
-enum class Style { Output, BlockInput };
+enum class Style { Output, BlockInput, Qwen4Dmtp };
 
 /// `--draft-tap`'s value.  "" is not a style: the caller keeps its default.  `block` is accepted as the short word for block-input.
 inline bool parse_style(const char* text, Style* out) {
@@ -35,16 +35,17 @@ inline bool parse_style(const char* text, Style* out) {
 inline const char* style_name(Style s) { return s == Style::BlockInput ? "block-input" : "output"; }
 
 /// The tensor a target layer id names: the completed output of `requested`, or the block input of the layer after it.
-inline int layer_of(int requested, Style s) { return s == Style::BlockInput ? requested + 1 : requested; }
+inline int layer_of(int requested, Style s) { return s == Style::Output ? requested : requested + 1; }
 
-/// Is this target id one the model can serve?  Both styles stop one short of the last layer: an output tap there is the model head's
-/// own input (nothing follows to read it), and a block-input tap at layer n_layers - 1 needs layer n_layers, which does not exist.
-inline bool requested_ok(int requested, int n_layers) { return requested >= 0 && requested < n_layers - 1; }
+/// Legacy styles stop one short of the last layer. Qwen4 dMTP also captures the final HC mix.
+inline bool requested_ok(int requested, int n_layers, Style s = Style::Output) {
+    return requested >= 0 && requested < n_layers - (s == Style::Qwen4Dmtp ? 0 : 1);
+}
 
 /// How many taps the whole chain keeps: the drafter's tap count (its landing buffer is [rows][this][n_embd]).
-inline int total(const std::vector<int>& requested, int n_layers) {
+inline int total(const std::vector<int>& requested, int n_layers, Style s = Style::Output) {
     int n = 0;
-    for (int r : requested) if (requested_ok(r, n_layers)) ++n;
+    for (int r : requested) if (requested_ok(r, n_layers, s)) ++n;
     return n;
 }
 
@@ -52,9 +53,10 @@ inline int total(const std::vector<int>& requested, int n_layers) {
 inline std::vector<int> stage_layers(const std::vector<int>& requested, Style s, int lb, int le, int n_layers) {
     std::vector<int> out;
     for (int r : requested) {
-        if (!requested_ok(r, n_layers)) continue;
+        if (!requested_ok(r, n_layers, s)) continue;
         const int l = layer_of(r, s);
-        if (l < lb || l >= le) continue;
+        // The dMTP final tap is the final HC mixer, after the last block.
+        if (l < lb || (l >= le && !(s == Style::Qwen4Dmtp && l == n_layers && le == n_layers))) continue;
         out.push_back(l);
     }
     return out;
@@ -64,7 +66,7 @@ inline std::vector<int> stage_layers(const std::vector<int>& requested, Style s,
 inline int slot0(const std::vector<int>& requested, Style s, int lb, int n_layers) {
     int n = 0;
     for (int r : requested) {
-        if (!requested_ok(r, n_layers)) continue;
+        if (!requested_ok(r, n_layers, s)) continue;
         if (layer_of(r, s) < lb) ++n;
     }
     return n;

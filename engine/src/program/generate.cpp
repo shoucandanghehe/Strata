@@ -1,5 +1,8 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#ifdef STRATA_HAVE_QWEN4_DMTP
+#include "strata/core/qwen4_dmtp.hpp"
+#endif
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -5964,6 +5967,44 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --elastic-slot-vram needs a native Qwen4 expert pack\n");
         return 2;
     }
+    const char* dmtp_pack = std::getenv("STRATA_QWEN4_DMTP_PACK");
+    const bool dmtp_on = dmtp_pack != nullptr && dmtp_pack[0] != '\0';
+#ifdef STRATA_HAVE_QWEN4_DMTP
+    const char* dmtp_head_env = dmtp_on ? std::getenv("STRATA_DMTP_SHARED_HEAD") : nullptr;
+    const bool dmtp_shared_head = dmtp_head_env && dmtp_head_env[0] == '1';
+    const char* dmtp_overlap_env = dmtp_on ? std::getenv("STRATA_DMTP_OVERLAP") : nullptr;
+    const bool dmtp_overlap = dmtp_overlap_env && dmtp_overlap_env[0] == '1';
+    const char* dmtp_tail_diag_env = dmtp_on ? std::getenv("STRATA_DMTP_TAIL_DIAG") : nullptr;
+    const bool dmtp_tail_diag = dmtp_tail_diag_env && std::strcmp(dmtp_tail_diag_env, "1") == 0;
+#endif
+    const char* dmtp_cost_env = dmtp_on ? std::getenv("STRATA_DMTP_COST_GATE") : nullptr;
+    const bool dmtp_cost_gate = dmtp_cost_env && std::strcmp(dmtp_cost_env, "1") == 0;
+    const char* dmtp_conf_env = dmtp_on ? std::getenv("STRATA_DMTP_TAIL_CONF") : nullptr;
+    const double dmtp_conf = dmtp_conf_env ? std::atof(dmtp_conf_env) : 0.0;
+    const double dmtp_tail_conf = std::clamp(dmtp_conf, 0.0, 1.0);
+    if (dmtp_on) {
+        if (dmtp_cost_gate && dmtp_conf != 0.0) {
+            std::fprintf(stderr, "strata dmtp: STRATA_DMTP_COST_GATE=1 requires STRATA_DMTP_TAIL_CONF=0 or unset\n");
+            return 1;
+        }
+#ifdef STRATA_HAVE_QWEN4_DMTP
+        const bool remote_experts = std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                                [](int64_t slots) { return slots > 0; });
+        if (!o.serve || !native_pack || !split_devs.empty() || remote_experts || o.peer_device >= 0 ||
+            o.vision || o.prefill_head_alias ||
+            o.draft != "mtp" || o.draft_auto || o.mtp.empty() || o.spec != 8 || o.lookup_max_t != 0 ||
+            o.batch != 0 || o.pipeline_windows != 0 || (o.mtp_max_t > 0 && o.mtp_max_t < 8)) {
+            std::fprintf(stderr, "strata serve: Qwen4 dMTP needs single-GPU native text --serve --draft mtp --mtp PACK --spec 8 --lookup-max-t 0 --batch 0\n");
+            return 1;
+        }
+        o.prompt_cache = 0;
+        o.suffix_draft = 0;
+        o.lookup_chain = 0;
+#else
+        std::fprintf(stderr, "strata serve: Qwen4 dMTP is unavailable in this build (requires q4_lite CUDA)\n");
+        return 1;
+#endif
+    }
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -8953,7 +8994,7 @@ int main(int argc, char** argv) {
     // and head are in.  DFlash2 (its pack, its ring and buffers, its draft head) is dropped by the same rule on that card; the single card keeps it as before (its own block decides).
     {
         const bool split_walk_drafter = multi_gpu && !stages.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr;
-        if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && std::getenv("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
+        if (!dmtp_on && !o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && std::getenv("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
             std::error_code fec1, fec2;
             const uint64_t layer_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "dense.bin", fec1) +
                                      (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "experts.bin", fec2);
@@ -9188,6 +9229,21 @@ int main(int argc, char** argv) {
                      strata::gguf_type_name((uint32_t) native_head.type()), (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
+#ifdef STRATA_HAVE_QWEN4_DMTP
+    // Load before expert-cache sizing; bind the shared weights after any head relocation.
+    std::optional<strata::core::Qwen4DmtpDraft> dmtp;
+    if (dmtp_on) {
+        if (o.mtp.empty() || !native_head.loaded() || g.n_layers != 40 || g.n_embd != 2048) {
+            std::fprintf(stderr, "strata serve: Qwen4 dMTP needs the Qwen4-35B-A3B target, native head and native MTP layer\n");
+            return 1;
+        }
+        dmtp.emplace();
+        if (!dmtp->load(dmtp_pack, primary_device, err)) {
+            std::fprintf(stderr, "strata serve: Qwen4 dMTP: %s\n", err.c_str());
+            return 1;
+        }
+    }
+#endif
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
     // what DFlash2's own draft head and logits will take when it binds (the MTP drafter's own bind_bytes when it is loaded; without the MTP
@@ -14488,6 +14544,9 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
 #endif
+#ifdef STRATA_HAVE_QWEN4_DMTP
+        if (dmtp) ver.set_qwen4_dmtp_taps();
+#endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
@@ -14498,6 +14557,28 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
+#ifdef STRATA_HAVE_QWEN4_DMTP
+        if (dmtp) {
+            std::string vocab_path;
+            if (dmtp_shared_head)
+                vocab_path = o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
+            if (!dmtp->bind(wt, &native_head, err, dmtp_shared_head ? &mtp : nullptr, vocab_path)) {
+                std::fprintf(stderr, "strata serve: Qwen4 dMTP: %s\n", err.c_str());
+                return 1;
+            }
+            if (dmtp_shared_head) std::fprintf(stderr, "strata serve: Qwen4 dMTP shares the MTP draft head\n");
+            if (dmtp_overlap) std::fprintf(stderr, "strata serve: Qwen4 dMTP overlaps context with MTP T1\n");
+        }
+#endif
+        if (dmtp_on) {
+            if (ver.max_t() < 8 || !ver.tapping() || ver.tap_total() != 5) {
+                std::fprintf(stderr, "strata serve: Qwen4 dMTP requires an eight-row verifier with all five target taps\n");
+                return 1;
+            }
+            std::fprintf(stderr, "strata serve: Qwen4 dMTP enabled: MTP T1 + six tail candidates; cold verifier-window prefill (exclude TTFT)\n");
+            if (dmtp_tail_conf > 0.0)
+                std::fprintf(stderr, "strata serve: Qwen4 dMTP tail confidence threshold %.6g\n", dmtp_tail_conf);
+        }
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -17586,7 +17667,8 @@ int main(int argc, char** argv) {
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
         int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
-        if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
+        if (dmtp_on) mtp.set_max_drafts(1);   // only T1 comes from MTP; the target verifier still has eight rows
+        else if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         static const auto get_shadow_codec = [](const std::string& pack_dir) -> strata::spec::ShadowCodec {
@@ -17608,6 +17690,14 @@ int main(int argc, char** argv) {
         sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 (Q4-C1): unset = the plain suffix drafter
         if (shadow_codec.encode != nullptr) sfx.set_shadow_codec(shadow_codec);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
+        if (dmtp_cost_gate) {
+            // The fresh policy has no measured costs, so a nonempty table must come from the fixed env table.
+            if (!policy.fixed() || policy.cost_table_text().empty()) {
+                std::fprintf(stderr, "strata dmtp: STRATA_DMTP_COST_GATE=1 requires STRATA_SPEC_FIXED=1 and STRATA_SPEC_FIXED_TABLE\n");
+                return 1;
+            }
+            std::fprintf(stderr, "strata dmtp: using cost-aware verification windows\n");
+        }
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
         struct DraftBandit { double tps[2] = {0, 0}; int n[2] = {0, 0}; int64_t reqs = 0; };   // [1] = DFlash2, [0] = MTP: decode tok/s of finished requests (--draft-rule learn)
@@ -21412,6 +21502,13 @@ int main(int argc, char** argv) {
                             requested_new, (long long) o.max_context);
                 continue;
             }
+            if (dmtp_on) {
+                if (geni || req_prefill_only || req_temperature > 0.0f || n == 0) {
+                    std::printf("ERR Qwen4 dMTP only supports nonempty text GEN with greedy sampling\n");
+                    continue;
+                }
+                req_ckpt = 0;
+            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -22862,6 +22959,18 @@ int main(int argc, char** argv) {
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
+#ifdef STRATA_HAVE_QWEN4_DMTP
+            if (dmtp) {
+                if (resume != 0 || reread_to > 0) {
+                    std::printf("ERR Qwen4 dMTP does not support prefix reuse\n");
+                    return 1;
+                }
+                if (!dmtp->begin_request(n + max_new + 8, err, n)) {
+                    std::printf("ERR Qwen4 dMTP: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+#endif
             if (use_mtp) mtp.set_prompt_len(n);
             // KVA: the draft layer's first real cell for the state this request continues from (0 for a cold read - the
             // first segment raises it if KVA approximates it - and for any state no KVA read produced)
@@ -22945,6 +23054,7 @@ int main(int argc, char** argv) {
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
+                if (dmtp_on) return true;   // the bulk path does not expose the checkpoint's five tensors
                 if (no_short || b - a > req_short_read) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
@@ -23187,6 +23297,9 @@ int main(int argc, char** argv) {
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
+#ifdef STRATA_HAVE_QWEN4_DMTP
+                    if (dmtp && !dmtp->context(ver.tap_dev(), T, q, e)) return false;
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
                     if (use_df2) {
                         const float* tp = df2_win_taps((int) T, e);
@@ -24175,7 +24288,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !dmtp_on && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
                                       req_spec_min_p);
@@ -24426,6 +24539,7 @@ int main(int argc, char** argv) {
             // This request's source planner: the live policy at its start, then only committed outcomes (no round
             // times, no rows past the accepted ones: their Philox counters are drawn again by the next rounds).
             auto source_policy = policy;
+            int64_t dmtp_t1_sent = 0, dmtp_t1_hits = 0;
             strata::core::MtpDrafter::DraftResult generation;
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
@@ -25440,6 +25554,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
+#ifdef STRATA_HAVE_QWEN4_DMTP
+            constexpr int dmtp_tail_steps = 6, dmtp_tail_topk = 16;
+            std::array<int32_t, dmtp_tail_steps * dmtp_tail_topk> dmtp_top16;
+            bool dmtp_top16_valid = false;
+#endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -25481,7 +25600,22 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (gated_proposal) {
+                if (dmtp_on) {
+                    T = first_window ? 1 : (int) std::min<int64_t>({8, cap_now() - produced_n, o.max_context - p});
+                    if (T > 2 && dmtp_cost_gate) {
+                        const double t1_rate = dmtp_t1_sent > 0 ? (double) dmtp_t1_hits / dmtp_t1_sent : dprob[0];
+                        T = source_policy.conditioned_tail_window(T, t1_rate, dprob.data() + 1);
+                    } else if (T > 2 && dmtp_tail_conf > 0.0) {
+                        // The confidence rule counts an anchor row; here that row represents T1,
+                        // whose score is excluded from the conditional tail product.
+                        strata::spec::WindowRuleIn wr;
+                        wr.df2_active = true;
+                        wr.draft_conf = dmtp_tail_conf;
+                        wr.cap = T - 1;
+                        wr.dprob = dprob.data() + 1;
+                        T = 1 + strata::spec::choose_window(wr);
+                    }
+                } else if (gated_proposal) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
@@ -25583,7 +25717,7 @@ int main(int argc, char** argv) {
                 // chain is run at another size (the rows past the real drafts are whatever the drafts array holds: valid ids that the verifier rejects);
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
                 bool win_forced = false;
-                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
+                if (!dmtp_on && dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
@@ -25782,7 +25916,7 @@ int main(int argc, char** argv) {
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-                else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                else if (!dmtp_on && strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
@@ -25850,6 +25984,13 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (dmtp_cost_gate && T > 1) {
+                    // Observe the verified prefix before EOS/STOP truncation or the next draft overwrites dprob.
+                    ++dmtp_t1_sent;
+                    dmtp_t1_hits += a > 0;
+                    if (a > 0 && T > 2)
+                        source_policy.observe_probs(dprob.data() + 1, T - 2, a - 1);
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -25863,7 +26004,7 @@ int main(int argc, char** argv) {
                 }
                 // A merged window contains prompt rows: every one must still be committed.
                 // Otherwise do not cache accepted rows whose outputs this request cannot emit.
-                if ((stop_bound || hold_on) && !merged)
+                if ((dmtp_on || stop_bound || hold_on) && !merged)
                     a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                            hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
                                                        outv.data(), [&](int32_t y) {
@@ -25932,6 +26073,9 @@ int main(int argc, char** argv) {
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
                 bool eos = false;
+#ifdef STRATA_HAVE_QWEN4_DMTP
+                const int64_t produced_before_window = produced_n;
+#endif
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
@@ -25963,7 +26107,62 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
+                bool drafted;
+#ifdef STRATA_HAVE_QWEN4_DMTP
+                double dmtp_mtp_ms = 0.0, dmtp_block_ms = 0.0;
+                if (dmtp) {
+                    // Observe the emitted correction before the next proposal overwrites the candidates.
+                    if (dmtp_top16_valid && !merged && fol == nullptr && !eos && !stop_req.load() &&
+                        a >= 1 && a <= dmtp_tail_steps && a < T_mtp - 1 &&
+                        produced_n - produced_before_window == a + 1 && drafts[(size_t) a] != outv[(size_t) a]) {
+                        const int32_t* row = dmtp_top16.data() + (a - 1) * dmtp_tail_topk;
+                        const int32_t* end = row + dmtp_tail_topk;
+                        const int32_t* hit = std::find(row, end, outv[(size_t) a]);
+                        std::fprintf(stderr, "strata dmtp tail diag: pos=%lld tail=%d target=%d rank=%d chosen=%d\n",
+                                     (long long) p, a, (int) outv[(size_t) a], hit == end ? 0 : (int) (hit - row) + 1,
+                                     (int) drafts[(size_t) a]);
+                    }
+                    dmtp_top16_valid = false;
+                    // run() finished the tap writes; commit(a+1) and the draft consume only this prefix.
+                    const auto can_draft_next = [&] {
+                        return !eos && cap_now() - produced_n > 1 && o.max_context - (p + a + 1) > 1 && !stop_req.load();
+                    };
+                    bool context_pending = dmtp_overlap && can_draft_next();
+                    drafted = dmtp->context(ver.tap_dev(), a + 1, p, err, !context_pending);
+                    if (drafted && can_draft_next()) {
+                        int generated = 0;
+                        const auto mtp_start = Clock::now();
+                        drafted = mtp.draft_long(a + 1, outv.data(), p, a, drafts.data(), err, dprob.data(), 0.0f, &generated);
+                        const auto mtp_end = Clock::now();
+                        dmtp_mtp_ms = std::chrono::duration<double, std::milli>(mtp_end - mtp_start).count();
+                        if (drafted && (generated != 1 || drafts[0] < 0)) {
+                            err = "Qwen4 dMTP: native MTP did not produce T1";
+                            drafted = false;
+                        }
+                        // R[p+a] paired with anchor A yields T1 and its synchronous FP32 head input.
+                        // A itself will enter target KV only if the next verifier commits that row.
+                        if (drafted && (!context_pending || !stop_req.load())) {
+                            drafted = dmtp->propose(p + a + 1, outv[(size_t) a], drafts[0], mtp.sample_dev(),
+                                                    drafts.data() + 1, dprob.data() + 1, err,
+                                                    dmtp_tail_diag ? dmtp_top16.data() : nullptr);
+                            dmtp_top16_valid = drafted && dmtp_tail_diag;
+                            if (drafted) context_pending = false;   // propose synchronized the draft stream
+                            dmtp_block_ms = std::chrono::duration<double, std::milli>(Clock::now() - mtp_end).count();
+                        }
+                    }
+                    // STOP or a failed MTP/proposal can bypass the draft-stream fence. The next
+                    // window (or verifier teardown on error) must not race the tap reads.
+                    if (context_pending) {
+                        std::string wait_err;
+                        if (!dmtp->wait(wait_err)) {
+                            if (drafted) err = std::move(wait_err);
+                            else err += "; " + wait_err;
+                            drafted = false;
+                        }
+                    }
+                } else
+#endif
+                drafted = !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                                nullptr, gated_proposal ? &generation : nullptr));
                 {
@@ -26010,6 +26209,14 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+#ifdef STRATA_HAVE_QWEN4_DMTP
+                if (dmtp) {
+                    const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                    std::fprintf(stderr, "strata dmtp MB: pos=%lld T=%d t1_proposed=%d t1_hit=%d tail_proposed=%d tail_hit=%d mtp_ms=%.3f block_ms=%.3f round_ms=%.3f\n",
+                                 (long long) p, T, T > 1, a > 0, std::max(0, T - 2), std::max(0, a - 1),
+                                 dmtp_mtp_ms, dmtp_block_ms, round_ms);
+                }
+#endif
                 if (gated_proposal && !eos && !initial_round)
                     source_policy.observe_committed(from_sfx, from_sfx ? T : std::min<int>(S_mtp, (int) std::min<int64_t>(S, o.max_context - p)),
                                                     a, sfx_match);

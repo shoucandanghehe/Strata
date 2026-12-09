@@ -343,6 +343,9 @@ public:
     /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
+    /// Choose an already drafted tail by expected committed tokens per millisecond.
+    /// The first draft has a separate acceptance rate and is kept whenever cap allows.
+    int conditioned_tail_window(int cap, double first_rate, const float* tail_prob) const;
 
 private:
     static int bucket(int match);

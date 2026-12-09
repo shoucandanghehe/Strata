@@ -930,7 +930,8 @@ void Verifier::set_peer(PeerExperts* peer, int parity) {
 
 int Verifier::tap_total() const {
     if (g_ == nullptr) return 0;
-    return strata::core::tap_plan::total(tap_req_, (int) g_->n_layers);
+    return strata::core::tap_plan::total(tap_req_, (int) g_->n_layers,
+                                        tap_qwen4_dmtp_ ? strata::core::tap_plan::Style::Qwen4Dmtp : strata::core::tap_plan::Style::Output);
 }
 
 bool Verifier::tapping_chain() const {
@@ -956,7 +957,8 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
                 err = "verify: the tap gather stream could not be created";
                 return false;
             }
-            int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+            using Style = strata::core::tap_plan::Style;
+            int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_qwen4_dmtp_ ? Style::Qwen4Dmtp : tap_block_ ? Style::BlockInput : Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
             for (int r = 0; r < rows; ++r) {
@@ -985,7 +987,8 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
                 return false;
             }
             // this stage's first tap among all of them: the requested layers below its first layer (core/tap_plan.hpp maps both styles)
-            int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+            using Style = strata::core::tap_plan::Style;
+            int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_qwen4_dmtp_ ? Style::Qwen4Dmtp : tap_block_ ? Style::BlockInput : Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
             for (int r = 0; r < rows; ++r) {
@@ -1179,6 +1182,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
+    if (tap_qwen4_dmtp_) tap_path = nullptr;
     // A layer split's stage taps the requested layers inside its own range [lb_, le_) into its own buffer [max_t][its taps][n_embd];
     // gather_taps() lands every stage's rows on the drafter's card.  The research dump (STRATA_TAP_FILE) needs the whole model in one verifier.
     const bool tap_whole = lb_ == 0 && le_ == g.n_layers;
@@ -1209,7 +1213,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (tap_path != nullptr || !tap_req_.empty()) {
         tap_layers_.clear();
-        const auto style = tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
+        using Style = strata::core::tap_plan::Style;
+        const auto style = tap_qwen4_dmtp_ ? Style::Qwen4Dmtp : tap_block_ ? Style::BlockInput : Style::Output;
         if (tap_path == nullptr) {
             tap_layers_ = strata::core::tap_plan::stage_layers(tap_req_, style, (int) lb_, (int) le_, (int) g.n_layers);
         } else {
@@ -1223,7 +1228,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 i = j + 1;
             }
         }
-        tap_slot_.assign((size_t) g.n_layers, -1);
+        tap_slot_.assign((size_t) g.n_layers + (tap_qwen4_dmtp_ ? 1 : 0), -1);
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
         const size_t nt = tap_layers_.size();
         if (nt == 0 && tap_path == nullptr) {
@@ -4044,6 +4049,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_on_ && tap_qwen4_dmtp_) {
+            const size_t nt = tap_layers_.size();
+            const size_t slot = (size_t) tap_slot_[(size_t) g.n_layers];
+            strata::kernels::df2_tap_rows(head_mixed_ + (size_t) h0 * N, tap_dev_ + ((size_t) h0 * nt + slot) * N,
+                                          nt * N, N, 1, HT, cs);
+        }
+#endif
         if (head_ != nullptr && head_->loaded()) {
             try {
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);

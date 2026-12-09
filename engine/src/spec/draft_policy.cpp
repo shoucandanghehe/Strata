@@ -983,6 +983,25 @@ void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
     }
 }
 
+int DraftPolicy::conditioned_tail_window(int cap, double first_rate, const float* tail_prob) const {
+    cap = std::clamp(cap, 1, max_t_);
+    if (cap < 3) return cap;
+
+    int best = 2;
+    double prefix = first_rate, expected = 1.0 + first_rate;
+    double best_rate = expected / cost_ms(best);
+    for (int width = 3; width <= cap; ++width) {
+        prefix *= draft_rate(tail_prob[width - 3]);
+        expected += prefix;
+        const double rate = expected / cost_ms(width);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best = width;
+        }
+    }
+    return best;
+}
+
 bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     cap = std::clamp(cap, 1, max_t_);
     if (idx == 0) {

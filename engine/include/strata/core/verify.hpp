@@ -473,6 +473,7 @@ public:
     /// completed output (the default, the mean of the hc streams: the incoai/Flash-Next tap).  Single-stage verifiers only;
     /// STRATA_TAP_FILE (research dump) turns the same buffer on without this call.  See core/tap_plan.hpp for the mapping.
     void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
+    void set_qwen4_dmtp_taps() { set_taps({0, 10, 20, 30, 39}, true); tap_qwen4_dmtp_ = true; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
     bool tap_block_input() const { return tap_block_; }
@@ -837,6 +838,7 @@ private:
     bool tap_on_ = false;
     bool tap_batch_ = false;                      ///< set_batch_taps
     bool tap_block_ = false;                      ///< set_taps(..., block_input): the next layer's input (core/tap_plan.hpp), not the layer output
+    bool tap_qwen4_dmtp_ = false;
     std::vector<int> tap_req_;                    ///< set_taps
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based; completed outputs, or block inputs of that layer)
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1

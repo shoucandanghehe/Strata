@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -1409,6 +1410,16 @@ __global__ void quant_rows_kernel(const float* x_, int K, int8_t* xq_, float* xd
     quant_block(v, blk, col, K, xq_, xd_);
 }
 
+#if !defined(__HIPCC__)
+__global__ void quant_rows_bf16_kernel(const uint16_t* __restrict__ x, int K, int rows, int8_t* __restrict__ xq,
+                                        float* __restrict__ xd) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
+    if (blk * 32 >= K) return;
+    const size_t i = (size_t) col * K + blk * 32 + lane;
+    quant_block(col < rows ? bf16f(x[i]) : 0.0f, blk, col, K, xq, xd);
+}
+#endif
+
 // RMS norm of row `col` (N values) then the planar quantization of the normalized values; also writes them when xn != null.  One block of 256 per row.
 __global__ void rms_quant_kernel(const float* h_, const float* gamma, float* xn_, int N, float eps,
                                  int8_t* xq_, float* xd_) {
@@ -1533,6 +1544,53 @@ __global__ void norm_rope_qk_kernel(const float* q_, const float* k_, const floa
     pdl_trigger();
     out[((size_t) r * heads + h) * HD + d] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
 }
+
+#if !defined(__HIPCC__)
+constexpr int DmtpHeadDim = 256;
+constexpr int DmtpHalfRope = 32;
+
+// One block per (row, head) of Q or K, with two channels per thread.
+__global__ void norm_rope_bf16_qk_kernel(uint16_t* __restrict__ q, uint16_t* __restrict__ k,
+                                        const uint16_t* __restrict__ qgamma, const uint16_t* __restrict__ kgamma,
+                                        const float* __restrict__ inv_freq, int q_heads, int kv_heads, int pos,
+                                        const int32_t* __restrict__ pos_dev, float eps) {
+    const int r = blockIdx.x, hh = blockIdx.y, d = threadIdx.x;
+    const bool is_q = hh < q_heads;
+    const int h = is_q ? hh : hh - q_heads, heads = is_q ? q_heads : kv_heads;
+    uint16_t* x = (is_q ? q : k) + ((size_t) r * heads + h) * DmtpHeadDim;
+    const uint16_t* gamma = is_q ? qgamma : kgamma;
+    constexpr int half = DmtpHeadDim / 2;
+    __shared__ float sums[half];
+    __shared__ float inv_rms;
+    __shared__ uint16_t normalized[2 * DmtpHalfRope];
+
+    const float lo = bf16f(x[d]), hi = bf16f(x[d + half]);
+    // Same descending reduction tree as the unfused 256-thread RMS kernel:
+    // stride 128 in registers, then 64 and 32 in shared memory, then the warp.
+    sums[d] = fmaf(lo, lo, 0.0f) + fmaf(hi, hi, 0.0f);
+    __syncthreads();
+    if (d < 32) {
+        const float ss = df2_wave_sum((sums[d] + sums[d + 64]) + (sums[d + 32] + sums[d + 96]));
+        if (d == 0) inv_rms = rsqrtf(__fmul_rn(ss, 1.0f / DmtpHeadDim) + eps);
+    }
+    __syncthreads();
+
+    // Keep the BF16 rounding that takes place between the two unfused launches.
+    const uint16_t y = __bfloat16_as_ushort(__float2bfloat16_rn(lo * inv_rms * (bf16f(gamma[d]) + 1.0f)));
+    x[d + half] = __bfloat16_as_ushort(__float2bfloat16_rn(hi * inv_rms * (bf16f(gamma[d + half]) + 1.0f)));
+    if (d < 2 * DmtpHalfRope) normalized[d] = y;
+    else x[d] = y;
+    __syncthreads();
+    if (d < DmtpHalfRope) {
+        const int p = (pos_dev ? *pos_dev : pos) + r;
+        float s, c;
+        sincosf(p * inv_freq[d], &s, &c);
+        const float a = bf16f(normalized[d]), b = bf16f(normalized[d + DmtpHalfRope]);
+        x[d] = __bfloat16_as_ushort(__float2bfloat16_rn(a * c - b * s));
+        x[d + DmtpHalfRope] = __bfloat16_as_ushort(__float2bfloat16_rn(b * c + a * s));
+    }
+}
+#endif
 
 // the context update's ring write: K norm + rope of (row, head) and the V copy, both into the head-major ring slot pos % slots
 __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
@@ -2113,6 +2171,15 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
     check("norm_rope_qk");
 }
 
+#if !defined(__HIPCC__)
+void df2_norm_rope_bf16_qk(uint16_t* q, uint16_t* k, const uint16_t* qgamma, const uint16_t* kgamma, const float* inv_freq,
+                          int rows, int q_heads, int kv_heads, int pos, const int32_t* pos_dev, float eps, void* stream) {
+    norm_rope_bf16_qk_kernel<<<dim3(rows, q_heads + kv_heads), DmtpHeadDim / 2, 0, (cudaStream_t) stream>>>(
+        q, k, qgamma, kgamma, inv_freq, q_heads, kv_heads, pos, pos_dev, eps);
+    check("norm_rope_bf16_qk");
+}
+#endif
+
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
     launch_pdl(kv_ring_kernel, dim3(rows, heads), dim3(HD), 0, (cudaStream_t) stream, kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
@@ -2378,6 +2445,14 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
     launch_pdl(quant_rows_kernel, dim3((K / 32 + 7) / 8, ncols), dim3(256), 0, (cudaStream_t) stream, x, K, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
+
+#if !defined(__HIPCC__)
+void df2_quant_rows_bf16(const uint16_t* x, int K, int rows, int ncols, void* xq, float* xd, void* stream) {
+    quant_rows_bf16_kernel<<<dim3((K / 32 + 7) / 8, ncols), 256, 0, (cudaStream_t) stream>>>(
+        x, K, rows, static_cast<int8_t*>(xq), xd);
+    check("quant_rows_bf16");
+}
+#endif
 
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
     launch_pdl(rms_quant_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);

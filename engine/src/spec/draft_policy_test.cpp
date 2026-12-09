@@ -31,6 +31,26 @@ int main() {
     std::printf("draft_policy_test\n");
     {
         DraftPolicy p(6);
+        const float tail[] = {0.75f, 0.75f, 0.75f, 0.75f};
+        const float weak_prefix[] = {0.01f, 0.99f, 0.99f, 0.99f};
+        const double wide_expensive[] = {9.0, 10.0, 11.0, 12.0, 14.0, 16.0};
+        p.set_fixed_costs(wide_expensive, 6);
+        check(p.conditioned_tail_window(6, 0.8, tail) == 4, "conditioned tail: expensive fifth row loses despite adding expected tokens");
+        const double cheap_sixth_row[] = {9.0, 10.0, 11.0, 12.0, 14.0, 14.1};
+        p.set_fixed_costs(cheap_sixth_row, 6);
+        check(p.conditioned_tail_window(6, 0.8, tail) == 6, "conditioned tail: test wider prefixes even if one width loses");
+        p.set_fixed_costs(wide_expensive, 6);
+        check(p.conditioned_tail_window(6, 0.8, weak_prefix) == 2, "conditioned tail: later high scores do not bypass a weak prefix");
+        check(p.conditioned_tail_window(1, 0.8, nullptr) == 1 &&
+              p.conditioned_tail_window(2, 0.8, nullptr) == 2, "conditioned tail: no scores are required before the first tail row");
+        const double wide_cheap[] = {9.0, 10.0, 11.0, 12.0, 12.1, 12.2};
+        p.set_fixed_costs(wide_cheap, 6);
+        check(p.conditioned_tail_window(6, 0.8, tail) == 6, "conditioned tail: the same proposal pays when extra rows are cheap");
+        for (int i = 0; i < 80; ++i) p.observe_probs(tail, 1, 0);
+        check(p.conditioned_tail_window(6, 0.8, tail) == 2, "conditioned tail: observed rejections outweigh the proposal score");
+    }
+    {
+        DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
         const DraftPolicy::Pick k = p.choose(4, 0, 0);
         check(!k.lookup && k.t == 4, "no proposal: the MTP window");

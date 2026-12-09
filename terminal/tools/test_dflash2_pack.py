@@ -173,5 +173,63 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertEqual(a.read_bytes(), b.read_bytes(), "byte for byte the same file")
 
 
+class Qwen4DmtpPack(unittest.TestCase):
+    def test_cli_quantizes_only_supported_dmtp_weights(self):
+        cfg = dict(CFG, hidden_size=2048, head_dim=256, rope_theta=1000000.0, partial_rotary_factor=0.5)
+        cfg["dflash_config"] = dict(CFG["dflash_config"], mtp_t1_residual=True, swa_window_size=128,
+                                    mtp_t1_residual_type="frozen_t1_lowrank_rmsnorm", known_prefix_tokens=2,
+                                    scored_query_slots=list(range(1, 7)), target_layer_ids=[0, 10, 20, 30, 39])
+        block = [-8] * 16 + [7] * 16
+        projection = np.tile(block, (16, 16))
+        book = np.tile(block, (4097, 8))
+        book[-1] *= 2
+        projections = {"fc.weight": projection}
+        books = {"candidate_selector.predecessor_codebook": book,
+                 "candidate_selector.successor_codebook": -book}
+        always_bf16 = {
+            "mtp_prefix_conditioner.down_proj.weight": projection,
+            "mtp_prefix_conditioner.proj.weight": projection[:, :256],
+            "mtp_prefix_conditioner.norm.weight": projection[0],
+            "layers.0.attn_hc.input_mix_weight_up.weight": projection[:, :256],
+            "layers.0.attn_hc.block_inject_weight.weight": projection[:4],
+            "layers.0.self_attn.q_norm.weight": projection[0],
+            "layers.0.attention_conv.base_kernel": projection.reshape(2, 8, 512),
+        }
+        arrays = projections | books | always_bf16
+        with tempfile.TemporaryDirectory() as tmp:
+            st, config, out = (Path(tmp) / p for p in ("draft.safetensors", "config.json", "draft.pack"))
+            write_safetensors(st, {"model." + name: a for name, a in arrays.items()})
+            config.write_text(json.dumps(cfg))
+            for flags, q4_names in (([], set()), (["--q4_0"], set(projections)),
+                                    (["--q4_0-selector"], set(projections | books))):
+                with self.subTest(flags=flags):
+                    subprocess.run([sys.executable, str(HERE / "dflash2_pack.py"), str(st), str(config), str(out), *flags],
+                                   check=True, capture_output=True)
+                    data = out.read_bytes()
+                    magic, version, index_len = struct.unpack_from("<4sII", data)
+                    self.assertEqual((magic, version), (b"DF2P", 1))
+                    base = 12 + index_len
+                    index = data[12:base].decode().splitlines()
+                    self.assertIn("cfg arch qwen4_dmtp", index)
+                    tensors = {w[1]: w[2:] for line in index if line.startswith("t ") for w in [line.split()]}
+                    self.assertEqual(tensors.keys(), arrays.keys())
+                    for name, a in arrays.items():
+                        dtype, *fields = tensors[name]
+                        rows, cols, off, size = map(int, fields)
+                        self.assertEqual(off % 256, 0, name)
+                        self.assertEqual((rows, cols), (np.prod(a.shape[:-1]), a.shape[-1]) if a.ndim > 1 else (a.size, 1))
+                        payload = data[base + off:base + off + size]
+                        if name not in q4_names:
+                            self.assertEqual(dtype, "bf16", name)
+                            self.assertEqual(payload, bf16(a).tobytes(), name)
+                        else:
+                            self.assertEqual(dtype, "q4_0", name)
+                            self.assertEqual(size, rows * cols // 32 * 18, name)
+                            sign = -1 if name.endswith("successor_codebook") else 1
+                            want = (struct.pack("<e", sign) + b"\xf0" * 16) * (cols // 32)
+                            last = (struct.pack("<e", 2 * sign) + b"\xf0" * 16) * (cols // 32) if name in books else want
+                            self.assertEqual(payload, want * (rows - 1) + last, name)
+
+
 if __name__ == "__main__":
     unittest.main()

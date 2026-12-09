@@ -134,6 +134,9 @@ public:
     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
     bool reserve_prefill(int64_t n, std::string& err);
     cudaStream_t stream() const { return cs_; }
+    /// Borrow the FP32 device row fed to the MTP head by a successful one-draft round.
+    /// Read only after synchronous draft_long() returns, before another MTP operation.
+    const float* sample_dev() const { return sample_; }
 
     /// Successful producer result, including a generated row that failed admission.
     /// budget is the actual producer max_steps; failure/entry resets both fields.

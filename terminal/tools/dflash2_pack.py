@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
+"""Pack a DFlash2 or Qwen4 dMTP safetensors checkpoint for the engine.
 
     python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
@@ -10,6 +10,8 @@ the tensors, each 256-byte aligned at its offset (from the end of the index).  I
 dtypes: "q8_0" (ggml Q8_0 blocks, 34 bytes per 32 values, rows of the weight matrix [out][in] one after the other: what the engine's
 multi-column MMVQ reads), "f32" (norms, the two conv base kernels), "q4_0" (--q4_0: ggml Q4_0 blocks, 18 bytes per 32 values, the matrices only; the engine tiles them like Q8_0, see gemm4_kernel in
 src/kernels/cuda/dflash2.cu), "bf16" (the selector's two codebooks: only gathered rows are read; with --q4_0-selector they are "q4_0" rows in block order, not tiled).
+Qwen4 dMTP defaults to original BF16 weights. --q4_0 quantizes only tile-compatible projections outside the prefix conditioner;
+--q4_0-selector also quantizes the gathered codebooks.
 The matrices' quantization matches ggml's quantize_row_q8_0 (d = amax / 127, q = round(x / d), d stored as fp16); the research harness
 (tools/dflash2/q8test.py) measured no acceptance loss from it.
 """
@@ -105,18 +107,71 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
+SELECTOR_CODEBOOKS = ("candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook")
+
+
+def dmtp_q4_chunks(raw, rows, cols):
+    bits = raw.view(np.uint16).reshape(rows, cols)
+    rows_per_step = max(1, (1 << 20) // cols)
+    for start in range(0, rows, rows_per_step):
+        w = (bits[start:start + rows_per_step].astype(np.uint32) << 16).view(np.float32)
+        yield quant_q4_0(w)
+
+
 def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
     f = SafeTensors(st_path)
+    if dc.get("mtp_t1_residual"):
+        if (cfg["hidden_size"], cfg["head_dim"], dc["mtp_t1_residual_type"], dc["known_prefix_tokens"],
+                dc["scored_query_slots"], dc["target_layer_ids"]) != (
+                2048, 256, "frozen_t1_lowrank_rmsnorm", 2, list(range(1, 7)), [0, 10, 20, 30, 39]):
+            raise ValueError("expected the Qwen4 dMTP dual-anchor checkpoint")
+        tensors, blobs, names = [], [], set()
+        for key in f.header:
+            name = key.removeprefix("model.")
+            dtype, shape, raw = f.raw(key)
+            if name in names or dtype != "BF16" or raw.nbytes != 2 * np.prod(shape):
+                raise ValueError(f"{key}: invalid Qwen4 dMTP BF16 tensor")
+            names.add(name)
+            pack_dtype, size, chunks = "bf16", raw.nbytes, (raw,)
+            if len(shape) == 2:
+                rows, cols = shape
+                if name in SELECTOR_CODEBOOKS:
+                    quantize = q4_selector
+                else:
+                    quantize = (q4 and name.endswith(".weight") and not name.startswith("mtp_prefix_conditioner.")
+                                and not name.removesuffix(".weight").endswith("norm")
+                                and rows % 16 == 0 and cols % 512 == 0)
+                if quantize:
+                    if cols % 32 != 0:
+                        raise ValueError(f"{key}: Q4_0 requires a multiple of 32 columns")
+                    pack_dtype, size = "q4_0", rows * (cols // 32) * 18
+                    chunks = dmtp_q4_chunks(raw, rows, cols)
+            tensors.append({"name": name, "dtype": pack_dtype, "shape": shape, "bytes": size})
+            blobs.append(chunks)
+        meta = {
+            "arch": "qwen4_dmtp", "hidden": cfg["hidden_size"], "layers": cfg["num_hidden_layers"],
+            "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
+            "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"],
+            "window": dc["swa_window_size"], "rope_theta": cfg["rope_theta"],
+            "rotary_dim": int(cfg["partial_rotary_factor"] * cfg["head_dim"]),
+            "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"],
+            "conv_kernel": dc["conv_kernel_size"], "mask_token": dc["mask_token_id"],
+            "rank": dc["selector_rank"], "top_k": dc["selector_top_k"],
+            "taps": dc["target_layer_ids"], "vocab": cfg["vocab_size"],
+            "source": "Piggy12/Qwen4-35B-A3B-dmtp",
+        }
+        return write_pack(out_path, meta, tensors, blobs, say)
+
     tensors = []
     blobs = []
 
     def add(name, dtype, shape, data):
         tensors.append({"name": name, "dtype": dtype, "shape": list(shape), "bytes": len(data)})
-        blobs.append(data)
+        blobs.append((data,))
 
     def mat(name, new=None):
         w = load_tensor(f, name)
@@ -163,6 +218,10 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
+    return write_pack(out_path, meta, tensors, blobs, say)
+
+
+def write_pack(out_path, meta, tensors, blobs, say):
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:
@@ -183,9 +242,10 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
     with open(out_path, "wb") as o:
         o.write(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
         base = o.tell()
-        for t, b in zip(tensors, blobs):
+        for t, chunks in zip(tensors, blobs):
             o.seek(base + t["offset"])
-            o.write(b)
+            for chunk in chunks:
+                o.write(chunk)
     say("wrote %s: %d tensors, %.1f MB" % (out_path, len(tensors), (base + off) / 1e6))
     return base + off
 

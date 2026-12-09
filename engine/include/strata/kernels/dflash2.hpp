@@ -78,6 +78,8 @@ struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
+/// CUDA dMTP: quantize BF16 x[rows][K] into the same planar INT8 and scale arrays, zeroing rows up to ncols (K is a multiple of 32).
+void df2_quant_rows_bf16(const uint16_t* x, int K, int rows, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
 /// df2_conv without residual, then quantized.
@@ -96,6 +98,11 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);
+/// CUDA dMTP: in-place BF16 Q/K RMS norm with zero-centered weights, then NeoX rotation of the first 64 of 256 channels.
+/// Both tensors are row-major [rows][heads][256]; inv_freq has 32 entries. Row r uses (pos_dev ? *pos_dev : pos) + r.
+/// For context K alone, pass q_heads = 0 and null Q and Q weights.
+void df2_norm_rope_bf16_qk(uint16_t* q, uint16_t* k, const uint16_t* qgamma, const uint16_t* kgamma, const float* inv_freq,
+                          int rows, int q_heads, int kv_heads, int pos, const int32_t* pos_dev, float eps, void* stream);
 /// The context update's write: K (norm + rope) and V of `rows` rows into the head-major rings at slot pos[r] % slots.  With `tag` (int64 per slot) the slot is
 /// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
