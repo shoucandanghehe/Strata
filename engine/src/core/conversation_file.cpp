@@ -873,7 +873,17 @@ void SessionHasher::update(const void* data, size_t n) {
         block(pending_);
         npending_ = 0;
     }
-    for (; n >= 32; p += 32, n -= 32) block(p);
+    if (n >= 32) {
+        // Keep the four independent accumulators in registers across the bulk read.
+        uint64_t a = lane_[0], b = lane_[1], c = lane_[2], d = lane_[3];
+        for (; n >= 32; p += 32, n -= 32) {
+            a = round1(a, load64(p));
+            b = round1(b, load64(p + 8));
+            c = round1(c, load64(p + 16));
+            d = round1(d, load64(p + 24));
+        }
+        lane_[0] = a; lane_[1] = b; lane_[2] = c; lane_[3] = d;
+    }
     if (n) std::memcpy(pending_, p, n);
     npending_ = n;
 }
