@@ -253,8 +253,8 @@ Set `STRATA_BATCH_SOLO_VERIFY=1` to try the single-sequence CUDA graph while one
 keeps its assigned slot and prefix cache. Prompt reading and multiple active slots keep using the batch graph.
 
 With `STRATA_BATCH_SOLO_DRAFT_POLICY=1` as well, a lone generating slot uses the solo loop's confidence rule and
-cost-based suffix choice. When DFlash2 has a draft, a suffix must agree with its first token. Mixed windows keep
-their existing draft policy.
+cost-based suffix choice. When DFlash2 has a draft, a suffix must agree with its first token. While DFlash2
+is deferred, an inexpensive suffix can run first. Mixed windows keep their existing draft policy.
 
 To ask for high priority, send `"strata_priority": "high"` in the JSON request. At a window boundary the engine
 can pause a lower-priority request and return its KV blocks to the pool. The paused stream stays open. When space

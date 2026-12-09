@@ -19179,7 +19179,7 @@ int main(int argc, char** argv) {
             bool used_sfx[64] = {};
             int nact_all = 0;
             bool solo_verify = false;
-            int solo_draft_slot = -1, solo_lookup_cap = 0, solo_match = 0;
+            int solo_draft_slot = -1, solo_lookup_n = 0, solo_match = 0;
             int32_t solo_lookup[strata::kernels::kVerifyMaxT];
             Clock::time_point solo_round_start;
             if (batch_df2) {
@@ -19214,9 +19214,14 @@ int main(int argc, char** argv) {
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, df2_cap);
                     if (b == solo_draft_slot) {
-                        // A deferred DFlash2 draft must be available before the lookup can be compared with it.
                         df2_extra[b] = df2_max;
-                        solo_lookup_cap = std::min(max_sfx, o.spec - 1);
+                        solo_draft_policy->set_context(q.p);
+                        const int lookup_cap = std::min(max_sfx, o.spec - 1);
+                        if (batch_sfx_on && lookup_cap > 0) {
+                            auto& sx = sync_batch_sfx(b);
+                            solo_lookup_n = sx.propose(lookup_cap, solo_lookup);
+                            solo_match = sx.last_match();
+                        }
                         continue;
                     }
 
@@ -19251,6 +19256,19 @@ int main(int argc, char** argv) {
                     BSlot& q = bs[(size_t) b];
                     if (q.rd_on || b >= 64 || df2_extra[b] == 0 || q.draft_ready || used_sfx[b]) continue;
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                    if (b == solo_draft_slot && d.has_deferred() && d.deferred_hi() == q.p) {
+                        // As in GEN, a good lookup can use the window while DFlash2 still owes its update.
+                        const auto pick = solo_draft_policy->choose_suffix(
+                            df2_extra[b] + 1, {solo_lookup, (size_t) solo_lookup_n}, solo_match, std::nullopt);
+                        if (pick.lookup) {
+                            df2_extra[b] = pick.t - 1;
+                            used_sfx[b] = true;
+                            if (trace)
+                                std::fprintf(stderr, "strata trace: solo draft slot %d pos %lld: deferred DFlash2, lookup width %d\n",
+                                             b, (long long) q.p, pick.t);
+                            continue;
+                        }
+                    }
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     const size_t row_bytes = (size_t) d.n_taps() * (size_t) g.n_embd * 4;
@@ -19275,7 +19293,7 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (solo_draft_slot >= 0) {
+                if (solo_draft_slot >= 0 && !used_sfx[solo_draft_slot]) {
                     const int b = solo_draft_slot;
                     const BSlot& q = bs[(size_t) b];
                     strata::spec::WindowRuleIn rule;
@@ -19286,13 +19304,9 @@ int main(int argc, char** argv) {
                     rule.dprob = q.dprob.data();
                     const int draft_width = strata::spec::choose_window(rule);
                     df2_extra[b] = draft_width - 1;
-                    solo_draft_policy->set_context(q.p);
-                    if (batch_sfx_on && solo_lookup_cap > 0) {
-                        auto& sx = sync_batch_sfx(b);
-                        const int n = sx.propose(solo_lookup_cap, solo_lookup);
-                        solo_match = sx.last_match();
+                    if (solo_lookup_n > 0) {
                         const auto pick = solo_draft_policy->choose_suffix(
-                            draft_width, {solo_lookup, (size_t) n}, solo_match,
+                            draft_width, {solo_lookup, (size_t) solo_lookup_n}, solo_match,
                             rule.draft_on ? std::optional{q.draft[0]} : std::nullopt);
                         if (pick.lookup) {
                             df2_extra[b] = pick.t - 1;
