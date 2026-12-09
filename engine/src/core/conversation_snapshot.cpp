@@ -105,6 +105,21 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
 }
 
+bool same_layout(const ConversationKv& image, const Layout& l, const ModelGeometry& g) {
+    return image.format == l.format && image.cells == l.cells && image.heads == g.n_head_kv &&
+           image.head_dim == g.head_dim && image.page_size == l.page_size && image.pooled_rows == l.pooled_rows &&
+           image.idx_dim == g.idx_key_dim;
+}
+
+bool pool_host_buffer(const QsaState& st, const void* alias, uint8_t*& base, size_t& capacity) {
+    const auto address = reinterpret_cast<uintptr_t>(alias);
+    const auto device = reinterpret_cast<uintptr_t>(st.host_device_base);
+    if (!st.host_cpu_base || address < device || address - device > st.host_allocation_bytes) return false;
+    base = st.host_cpu_base + (address - device);
+    capacity = st.host_allocation_bytes - (address - device);
+    return true;
+}
+
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
@@ -431,15 +446,9 @@ bool restore_payload(const ConversationKv& image, const QsaState& st, const std:
         if (sizes[i] == 0) continue;
         auto* base = static_cast<uint8_t*>(dst[i]);
         size_t capacity = 0;
-        if (pooled) {
-            const auto alias = reinterpret_cast<uintptr_t>(base);
-            const auto device = reinterpret_cast<uintptr_t>(st.host_device_base);
-            if (!st.host_cpu_base || alias < device || alias - device > st.host_allocation_bytes) {
-                error = "conversation snapshot: missing pool host mapping";
-                return false;
-            }
-            base = st.host_cpu_base + (alias - device);
-            capacity = st.host_allocation_bytes - (alias - device);
+        if (pooled && !pool_host_buffer(st, dst[i], base, capacity)) {
+            error = "conversation snapshot: missing pool host mapping";
+            return false;
         }
         const size_t skip = shared_cells ? src[i]->size() / size_t(image.cells) * shared_cells : 0;
         if (!src[i]->visit(skip, sizes[i] - skip, [&](const uint8_t* p, size_t n, size_t at) {
@@ -450,6 +459,7 @@ bool restore_payload(const ConversationKv& image, const QsaState& st, const std:
                             error = "conversation snapshot: pool restore outside host allocation";
                             return false;
                         }
+                        if (base + off == p + done) return true;   // the file read already placed these bytes here
                         spans.push_back({base + off, p + done, len});
                         return true;
                     });
@@ -676,9 +686,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     if (!valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-    if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
-        image.head_dim != g.head_dim || image.page_size != l.page_size || image.pooled_rows != l.pooled_rows ||
-        image.idx_dim != g.idx_key_dim) {
+    if (!same_layout(image, l, g)) {
         error = "conversation snapshot: incompatible K/V geometry";
         return false;
     }
@@ -703,6 +711,32 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
     return true;
+}
+
+SessionKvReadTarget conversation_pool_read_target(const ConversationKv& image, const QsaState& st,
+                                                 const ModelGeometry& g, int64_t captured, int64_t reserved,
+                                                 size_t part, size_t bytes) {
+    if (part >= 4 || bytes == 0 || !st.prefix_pool || !st.host.chunk_host) return {};
+    Layout l{};
+    std::string error;
+    if (!layout(st, g, captured, true, l, error) || !valid(st, l, captured, error) ||
+        !same_layout(image, l, g) || l.cells > reserved) return {};
+    const std::array<size_t, 4> sizes{l.data, l.value_data, l.scales, l.value_scales};
+    if (sizes[part] != bytes) return {};
+    uint8_t* base = nullptr;
+    size_t capacity = 0;
+    if (!pool_host_buffer(st, pools(st)[part], base, capacity)) return {};
+    SessionKvReadTarget target;
+    const size_t page_bytes = bytes / size_t(l.cells / l.page_size);
+    target.chunk_bytes = page_bytes << st.host.chunk_shift;
+    for (size_t n = bytes, i = 0; n; ++i) {
+        const int32_t physical = st.host.chunk_host[i];
+        const size_t len = std::min(n, target.chunk_bytes);
+        if (physical < 0 || size_t(physical) >= capacity / target.chunk_bytes) return {};
+        target.chunks.push_back(base + size_t(physical) * target.chunk_bytes);
+        n -= len;
+    }
+    return target;
 }
 
 bool conversation_kv_slice(ConversationKv& out, const ConversationKv& source, const QsaState& st,

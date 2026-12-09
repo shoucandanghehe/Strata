@@ -595,12 +595,28 @@ struct SessionReadTrace {
 
 class FileSource {
 public:
-    explicit FileSource(RawFile& f, SessionReadTrace* trace) : buf_(aligned_block()), f_(f), trace_(trace) {}
-    bool ok() const { return buf_ != nullptr; }
-    std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
-    SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
+    FileSource(RawFile& f, SessionReadTrace* trace, bool pass_through)
+        : buf_(pass_through ? Aligned{} : aligned_block()), f_(f), trace_(trace), pass_through_(pass_through) {}
+    bool ok() const { return pass_through_ || buf_ != nullptr; }
+    std::string error() const {
+        if (!ok()) return "out of memory for the read buffer";
+        return eof_ ? "file ends early" : f_.error();
+    }
+    SessionError kind() const { return !ok() ? SessionError::memory : eof_ ? SessionError::io : f_.kind(); }
     bool read(void* p, size_t n, SessionHasher* hash = nullptr) {
         uint8_t* d = static_cast<uint8_t*>(p);
+        if (pass_through_) {
+            while (n) {
+                const size_t step = progress ? kBlock - (size_t) (total_ - reported_) : kBlock;
+                const long long r = read_some(d, std::min(n, step));
+                if (r <= 0) { eof_ = r == 0; return false; }
+                const size_t c = (size_t) r;
+                if (hash) hash->update(d, c);
+                d += c; n -= c; total_ += c;
+                if (total_ == kHeader || total_ - reported_ == kBlock || total_ == expected) report();
+            }
+            return true;
+        }
         while (n) {
             if (at_ == have_ && !fill()) return false;
             const size_t c = std::min(n, have_ - at_);
@@ -615,34 +631,42 @@ public:
     std::optional<Ticker> progress;
     uint64_t expected = 0;
 private:
+    long long read_some(uint8_t* dst, size_t bytes) {
+        const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
+        const long long r = f_.read_some(dst, bytes);
+        if (trace_) {
+            trace_->io += ReadClock::now() - start;
+            if (r > 0) (f_.direct() ? trace_->direct_bytes : trace_->buffered_bytes) += (uint64_t) r;
+        }
+        return r;
+    }
+    void report() {
+        if (!progress || total_ == reported_) return;
+        const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
+        (*progress)(total_, expected);
+        if (trace_) trace_->progress += ReadClock::now() - start;
+        reported_ = total_;
+    }
     bool fill() {
         at_ = have_ = 0;
         while (have_ < kBlock) {
-            const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
-            const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
-            if (trace_) {
-                trace_->io += ReadClock::now() - start;
-                if (r > 0) (f_.direct() ? trace_->direct_bytes : trace_->buffered_bytes) += (uint64_t) r;
-            }
+            const long long r = read_some(buf_.get() + have_, kBlock - have_);
             if (r < 0) return false;
             if (r == 0) break;
             have_ += (size_t) r;
             if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
         }
-        const uint64_t before = total_;
         total_ += have_;
-        if (progress && total_ > before) {
-            const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
-            (*progress)(total_, expected);
-            if (trace_) trace_->progress += ReadClock::now() - start;
-        }
+        report();
+        eof_ = have_ == 0;
         return have_ > 0;
     }
     Aligned buf_;
     RawFile& f_;
     SessionReadTrace* trace_;
     size_t at_ = 0, have_ = 0;
-    uint64_t total_ = 0;
+    uint64_t total_ = 0, reported_ = 0;
+    bool pass_through_, eof_ = false;
 };
 
 // ---- serialization: the same walk counts (f == nullptr) and writes
@@ -769,11 +793,28 @@ struct In {
         v.resize((size_t) n);
         return raw(v.data(), (size_t) n * sizeof(T));
     }
-    bool buffer(ConversationBuffer& b, size_t part) {
+    bool buffer(ConversationKv& kv, ConversationBuffer& b, size_t part) {
         uint64_t n = 0;
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
-        b = {};
+        if (n && part < 4 && limits.kv_target) {
+            auto target = limits.kv_target(kv_layer, kv, part, (size_t) n);
+            if (!target.chunks.empty()) {
+                const size_t chunk = target.chunk_bytes, bytes = (size_t) n;
+                if (!chunk || target.chunks.size() != 1 + (bytes - 1) / chunk ||
+                    std::any_of(target.chunks.begin(), target.chunks.end(), [](const uint8_t* p) { return !p; }))
+                    return fail("invalid K/V read target");
+                std::vector<const uint8_t*> aliases(target.chunks.begin(), target.chunks.end());
+                size_t remaining = bytes;
+                for (uint8_t* dst : target.chunks) {
+                    const size_t c = std::min(chunk, remaining);
+                    if (!raw(dst, c)) return false;
+                    remaining -= c;
+                }
+                b.borrow_chunks(std::move(aliases), chunk, bytes);
+                return true;
+            }
+        }
         // Every byte is overwritten before hashing; a short read discards the unpublished image.
         b.resize_for_overwrite((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
@@ -818,8 +859,8 @@ bool get_payload(In& in, SavedConversation& s) {
             !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
         if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
         k.format = (int) format;
-        if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
-            !in.buffer(k.pooled, 4)) return false;
+        if (!in.buffer(k, k.k, 0) || !in.buffer(k, k.v, 1) || !in.buffer(k, k.k_scale, 2) ||
+            !in.buffer(k, k.v_scale, 3) || !in.buffer(k, k.pooled, 4)) return false;
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
@@ -1298,7 +1339,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw, tracing ? &trace : nullptr);
+    // v1 payload offsets need not be sector-aligned. Keep aligned staging for direct I/O.
+    FileSource f(raw, tracing ? &trace : nullptr, limits.kv_target && !raw.direct());
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);

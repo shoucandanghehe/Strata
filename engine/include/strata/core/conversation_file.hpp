@@ -138,8 +138,8 @@ struct SessionStatus {
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
 // created (0) and after every block it hands to the OS (16 MiB, or less for the last one: a small file reports too);
-// a read reports after every block it reads (16 MiB, or what is left; the first one, which holds the header, too).
-// Each report follows a completed transfer of at most 16 MiB: no step between two reports moves more.
+// a read reports after each staging block, or after the header and every 16 MiB of subsequent read-through data
+// (including the final partial block). No step between two reports moves more than 16 MiB.
 using SessionProgress = std::function<void(uint64_t done, uint64_t total)>;
 // A step that does not stream - one call that blocks until it is done, over far more than 16 MiB or on the OS's
 // schedule (flushing the file, the rename and folder flush) - is announced before it starts, with the bytes it
@@ -212,6 +212,13 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);
 
+// Private non-overlapping writable chunks covering one whole K/V part in logical order. All chunks have
+// chunk_bytes bytes except the last, which only needs room for the remaining bytes. An empty list declines the part.
+struct SessionKvReadTarget {
+    std::vector<uint8_t*> chunks;
+    size_t chunk_bytes = 0;
+};
+
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
@@ -232,11 +239,15 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    // Called for nonempty, size-validated parts 0..3 with the parsed layer header. Buffered reads go
+    // straight to the destination. Chunks must remain private and alive until the parsed image is dropped;
+    // on failure discard their contents, since validation may follow writes.
+    std::function<SessionKvReadTarget(size_t layer, const ConversationKv&, size_t part, size_t bytes)> kv_target;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
-// What the RAM preflight is asked for a file of `file_bytes`: the parsed image (about the payload), the 16 MiB read
-// buffer, and the per-allocation overhead of its arrays (a page per 16 MiB segment plus the small vectors).
+// Conservative RAM preflight for `file_bytes`: the parsed image (about the payload), a 16 MiB staging
+// allowance, and the per-allocation overhead of its arrays (a page per 16 MiB segment plus the small vectors).
 uint64_t session_read_peak_bytes(uint64_t file_bytes);
 // Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks

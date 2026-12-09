@@ -23,6 +23,10 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
+// Writable spans in a private, unpublished INT8 reservation. Empty if this part needs an owned read buffer.
+SessionKvReadTarget conversation_pool_read_target(const ConversationKv& image, const QsaState& state,
+                                                 const ModelGeometry& g, int64_t captured, int64_t reserved,
+                                                 size_t part, size_t bytes);
 // Retain only the requested extent of a validated layer. Full chunks stay aliased;
 // the boundary page and index rows are copied before the source can be released.
 bool conversation_kv_slice(ConversationKv& out, const ConversationKv& source, const QsaState& state,

@@ -3,6 +3,7 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -219,6 +220,98 @@ int main() {
               "an aliased prefix writes identical session-file bytes");
         k = {};
         check(lifetime.expired(), "releasing the final alias releases its owner");
+    }
+    {
+        SavedConversation flat;
+        flat.live.ids = {1, 2, 3, 4};
+        auto& kv = flat.kv.emplace_back();
+        kv.format = 2; kv.cells = 3; kv.heads = 1; kv.head_dim = 4;
+        kv.k = {11, 12, 13, 21, 22, 23, 31, 32};
+        kv.v = {41, 42};
+        kv.k_scale = {51};
+        kv.v_scale = {61};
+        kv.pooled = {71, 72};
+        const auto path = dir / "read-target.bin", saved_again = dir / "read-target-rewritten.bin";
+        check(session_file_write(path.string(), flat, id, written, error), "write read-target fixture");
+        const auto v1 = slurp(path);
+        // Put the logical chunks in descending address order, with gaps and a guard byte beyond the short tail.
+        std::array<uint8_t, 16> host{};
+        const std::vector<uint8_t*> chunks{host.data() + 13, host.data() + 7, host.data() + 1};
+        size_t calls = 0;
+        SessionReadLimits limits;
+        limits.kv_target = [&](size_t layer, const ConversationKv& header, size_t part, size_t bytes) {
+            check(layer == 0 && header.format == 2 && header.cells == 3 && header.heads == 1 &&
+                  header.head_dim == 4 && part == calls++, "callback receives the validated size and layer header in order");
+            const std::array<size_t, 4> sizes{8, 2, 1, 1};
+            check(part < sizes.size() && bytes == sizes[part], "callback covers only K, V and scales");
+            return part == 0 ? SessionKvReadTarget{chunks, 3} : SessionKvReadTarget{};
+        };
+        std::vector<uint64_t> progress;
+        limits.progress = [&](uint64_t done, uint64_t total) {
+            check(total == v1.size() && (progress.empty() || done > progress.back()),
+                  "read-through progress reports increasing file bytes");
+            progress.push_back(done);
+        };
+        SavedConversation back;
+        size_t read = 0;
+        check(session_file_read(path.string(), id, back, read, error, limits) &&
+              read == v1.size() && same(flat, back) && calls == 4, "mixed borrowed and owned K/V round trip");
+        check(!progress.empty() && progress.back() == read, "read-through progress covers the whole file");
+        const auto& got = std::as_const(back).kv.front();
+        size_t seen = 0;
+        check(got.k.visit(0, 8, [&](const uint8_t* p, size_t n, size_t at) {
+                  if (seen >= chunks.size() || p != chunks[seen] || at != seen * 3 || n != (seen == 2 ? 2 : 3))
+                      return false;
+                  ++seen;
+                  return true;
+              }) && seen == 3 && got.k.segment_count() == 0 && !got.k.shared_owner() && host[3] == 0,
+              "borrowed K aliases each exact destination span including a short tail and owns no pool reference");
+        check(got.v.segment_count() == 1 && got.pooled.segment_count() == 1,
+              "declined V and untargeted pooled rows use owned storage");
+        auto edited = got.k;
+        check(edited.visit(7, 1, [](uint8_t* p, size_t, size_t) { *p = 255; return true; }) &&
+              edited == ConversationBuffer{11, 12, 13, 21, 22, 23, 31, 255} && host[2] == 32,
+              "mutable visit materializes the borrowed part without writing into the caller's chunks");
+        check(session_file_write(saved_again.string(), back, id, written, error) &&
+              slurp(saved_again) == v1, "a borrowed read-through image rewrites to identical v1 bytes");
+        back = {};   // release the view before the next unpublished read overwrites its backing
+
+        auto corrupt = v1;
+        const std::array<char, 8> k_bytes{11, 12, 13, 21, 22, 23, 31, 32};
+        const auto k_at = std::search(corrupt.begin(), corrupt.end(), k_bytes.begin(), k_bytes.end());
+        check(k_at != corrupt.end(), "fixture contains the exact K payload bytes");
+        *k_at ^= 0x40;
+        spit(path, corrupt);
+        auto keep = flat;
+        calls = 0; read = 99; progress.clear();
+        SessionStatus status;
+        check(!session_file_read(path.string(), id, keep, read, error, limits, &status) &&
+              status.error == SessionError::invalid && error.find("payload checksum mismatch") != std::string::npos &&
+              host[13] == (11 ^ 0x40) && calls == 4 && read == 99 && same(flat, keep),
+              "corrupt borrowed bytes are hashed and rejected without publishing the parsed image");
+
+        calls = 0; progress.clear();
+        limits.max_kv_bytes = {{{7, 2, 1, 1, 2}}};
+        check(rejects(path, id, "engine's limit", limits) && calls == 0,
+              "oversized part is refused before the destination callback");
+#ifndef _WIN32
+        spit(path, v1);
+        const size_t cut = (size_t) (k_at - corrupt.begin()) + 1;
+        limits.max_kv_bytes.clear();
+        limits.progress = {};
+        const char* inherited_buffered = std::getenv("STRATA_SESSION_BUFFERED");
+        const std::string saved_buffered = inherited_buffered ? inherited_buffered : "";
+        // Exercise a short pass-through read; aligned I/O can already have this small file staged.
+        set_env("STRATA_SESSION_BUFFERED", "1");
+        limits.kv_target = [&](size_t, const ConversationKv&, size_t, size_t) {
+            fs::resize_file(path, cut);   // after fstat, with the read descriptor still open
+            return SessionKvReadTarget{chunks, 3};
+        };
+        check(!session_file_read(path.string(), id, keep, read, error, limits, &status) &&
+              status.error == SessionError::io && error.find("file ends early") != std::string::npos &&
+              read == 99 && same(flat, keep), "short read into a borrowed chunk reports a file error without publishing");
+        set_env("STRATA_SESSION_BUFFERED", inherited_buffered ? saved_buffered.c_str() : nullptr);
+#endif
     }
     // writing twice produces the same bytes (deterministic format)
     {

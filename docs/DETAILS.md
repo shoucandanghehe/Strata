@@ -869,8 +869,13 @@ system prompt with a billing header that changes on every request; the server pi
 
 With dynamic KV slots, a chat that includes pictures also saves its latest state before freeing the request's memory.
 Follow-up requests reuse that prefix when the text and pictures still match.
-Dynamic text slots can also restore a longer matching prefix from the SSD cache. The restored KV is copied into
-private blocks in the host pool. A RAM hit still shares completed blocks when available.
+Dynamic text slots can also restore a longer matching prefix from the SSD cache. A RAM hit still shares completed
+blocks when available. With `--kv-share-prefix` and `STRATA_SSD_POOL_DIRECT_READ=1`, the SSD reader fills private
+host KV blocks directly when the captured data fits the reservation. It checks the full file before the request uses
+the restored prefix. Larger captures use the regular restore path. The index and running model state are still
+restored separately; only the unread suffix is sent through prompt computation.
+Buffered reads go into the destination spans directly. Aligned direct I/O keeps its small staging buffer for the
+file's unaligned fields. Either path avoids building and then copying a second full K/V image.
 
 | Option | Effect |
 | --- | --- |

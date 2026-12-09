@@ -15284,7 +15284,7 @@ int main(int argc, char** argv) {
         // A disk hit is loaded only after checking that its full image fits beside the live requests.
         auto read_spilled = [&](const strata::core::ConversationCache::Match& match,
                                 const strata::core::SessionState& session, const strata::core::QsaState* draft,
-                                strata::core::SavedConversation& image) {
+                                strata::core::SavedConversation& image, bool direct_pool = false) {
             if (!spill_id) return false;
             const auto entry = spill.find(match.serial);
             if (!entry) return false;
@@ -15312,8 +15312,22 @@ int main(int argc, char** argv) {
                 limits.max_file_bytes = entry->bytes;
                 if (admit(strata::core::session_read_peak_bytes(entry->bytes)) &&
                     strata::core::conversation_session_read_limits(limits, session, g, draft,
-                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why))
+                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) {
+                    if (direct_pool) {
+                        const auto captured = (int64_t) entry->live.ids.size();
+                        const int64_t reserved = kv_pool.reserved_cells(session);
+                        // SSD admissions own private chunks; the scheduler publishes the slot only after restore.
+                        if (captured <= reserved && kv_pool.prepare_write(session, 0, captured)) {
+                            limits.kv_target = [&, captured, reserved](size_t layer, const strata::core::ConversationKv& k,
+                                                                       size_t part, size_t bytes) {
+                                return strata::core::conversation_pool_read_target(
+                                    k, session.qsa_states[session.qsa_ord0 + (int64_t) layer], g,
+                                    captured, reserved, part, bytes);
+                            };
+                        }
+                    }
                     loaded = spill.take_serial(match.serial, *spill_id, limits, image, why);
+                }
             } catch (const std::bad_alloc&) {
                 why = "not enough RAM to read it";
             }
@@ -18425,6 +18439,8 @@ int main(int argc, char** argv) {
             return strata::core::conversation_memory_admit(
                 mem ? std::optional<uint64_t>(mem->available) : std::nullopt, bytes, floor);
         };
+        const bool ssd_pool_direct_read = kv_pool.sharing() &&
+            strata::program::batch_groups::switch_on(std::getenv("STRATA_SSD_POOL_DIRECT_READ"));
         auto restore_dynamic_prefix = [&](BSlot& sl, strata::core::SessionState& session,
                                           strata::core::Dflash2Drafter& draft) {
             strata::core::SavedConversation disk;
@@ -18432,7 +18448,7 @@ int main(int argc, char** argv) {
             const bool from_disk = match.tokens > 0;
             const strata::core::SavedConversation* donor;
             if (from_disk) {
-                if (!read_spilled(match, session, nullptr, disk)) return true;
+                if (!read_spilled(match, session, nullptr, disk, ssd_pool_direct_read)) return true;
                 donor = &disk;
             } else {
 #ifdef STRATA_WITH_LOOP
@@ -18481,14 +18497,24 @@ int main(int argc, char** argv) {
             sl.rd_at = (size_t) sl.p + 1;
             while (sl.next_rd_cut() <= sl.p) sl.rd_cuts.pop_back();
             if (!sl.rd_cuts.empty()) {
-                // Preserve the exact checkpoints on this branch, when their host copies fit.
+                // A disk image is private to this read; keeping its checkpoints needs no second state allocation.
+                const bool move_disk = from_disk && ssd_pool_direct_read;
                 size_t bytes = at->bytes();
                 for (const auto& c : donor->checkpoints)
                     if (c.ids.size() < at->ids.size()) bytes += c.bytes();
-                if (bytes <= ((size_t) o.conversation_cache_mib << 20) && snapshot_room(bytes)) {
+                if (bytes <= ((size_t) o.conversation_cache_mib << 20) && (move_disk || snapshot_room(bytes))) {
                     try {
-                        sl.checks = strata::core::conversation_checkpoints_prefixing(donor->checkpoints, at->ids, false);
-                        sl.checks.push_back(*at);
+                        if (move_disk) {
+                            sl.checks.reserve(disk.checkpoints.size() + 1);
+                            for (auto& c : disk.checkpoints)
+                                if (c.ids.size() < sl.ids.size() && std::equal(c.ids.begin(), c.ids.end(), sl.ids.begin()))
+                                    sl.checks.push_back(std::move(c));
+                            sl.checks.push_back(std::move(match.live ? disk.live :
+                                disk.checkpoints[(size_t) (at - disk.checkpoints.data())]));
+                        } else {
+                            sl.checks = strata::core::conversation_checkpoints_prefixing(donor->checkpoints, at->ids, false);
+                            sl.checks.push_back(*at);
+                        }
                         for (auto& c : sl.checks) c.pinned = false;
                         sl.checks.back().used = ++check_clock;
                     } catch (const std::bad_alloc&) {

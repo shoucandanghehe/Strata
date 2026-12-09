@@ -71799,6 +71799,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SSD_POOL_DIRECT_READ",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18443,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md",
+    "docs/DETAILS.md"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Read SSD session K/V into private INT8 host pool blocks when the captured extent fits, with full file validation.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_STACK_ISOLATE",
    "backends": [
     "hip"

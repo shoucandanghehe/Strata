@@ -242,12 +242,16 @@ cache; their pool cells go back to live requests when the turn ends. The target 
 checkpoint, and DFlash2 builds its context from the new rows. API usage and the Monitor's completed requests
 report the restored token count.
 
+Set `STRATA_SSD_POOL_DIRECT_READ=1` with `--kv-share-prefix` to read a matching SSD image directly into private
+pool blocks when it fits the request's reservation. The entire file is checked before the request uses the prefix.
+
 Set `STRATA_SLOT_CHUNK_PREFILL=1` with `--no-prefill-borrow` to read a lone text request in `--prefill` chunks
 directly into its assigned slot. The scheduler checks for new requests and cancellation between chunks. When
 another slot is active, prompts and replies use the same small mixed windows as before.
 
 Set `STRATA_BATCH_SOLO_VERIFY=1` to try the single-sequence CUDA graph while one slot is generating. The request
 keeps its assigned slot and prefix cache. Prompt reading and multiple active slots keep using the batch graph.
+
 With `STRATA_BATCH_SOLO_DRAFT_POLICY=1` as well, a lone generating slot uses the solo loop's confidence rule and
 cost-based suffix choice. When DFlash2 has a draft, a suffix must agree with its first token. Mixed windows keep
 their existing draft policy.

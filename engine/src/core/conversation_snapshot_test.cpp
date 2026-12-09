@@ -764,6 +764,27 @@ void shared_snapshots() {
           "aliasing omits full host payload from the estimate without changing logical snapshot bytes");
     auto owned_target = b.state;
     owned_target.prefix_pool = nullptr; // read the target independently of the aliased capture path
+    namespace fs = std::filesystem;
+    const auto file = fs::temp_directory_path() /
+        ("strata-kv-slice-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const SessionFileIdentity id{1, 2};
+    uint64_t bytes = 0;
+    check(session_file_write(file, snapshot, id, bytes, err), "keep the old branch on disk before releasing blocks");
+    {
+        SessionReadLimits limits;
+        limits.kv_target = [&](size_t, const ConversationKv& image, size_t part, size_t n) {
+            return conversation_pool_read_target(image, b.state, g, captured, pool.reserved_cells(lane_b), part, n);
+        };
+        SavedConversation direct;
+        const int32_t first_chunk = b.state.host.chunk_host[0], second_chunk = b.state.host.chunk_host[1];
+        check(session_file_read(file, id, direct, bytes, err) && !direct.kv.empty() &&
+              direct.kv.front().k.shared_size() == flat.k.size(),
+              "load disk K/V straight into the private non-contiguous target");
+        check(!direct.kv.empty() && conversation_kv_restore_prefix(direct.kv.front(), b.state, b.g, captured, branch, true, err) &&
+              conversation_kv_save(got, owned_target, b.g, branch, true, err) && equal(got, expected_branch) &&
+              b.state.host.chunk_host[0] == first_chunk && b.state.host.chunk_host[1] == second_chunk &&
+              equal(shared, flat), "direct SSD restore keeps byte-exact checkpoint K/V and leaves the donor alone");
+    }
     check(conversation_kv_restore_prefix(shared, b.state, b.g, captured, branch, true, err) &&
           conversation_kv_save(got, owned_target, b.g, branch, true, err) && equal(got, expected_branch) &&
           b.state.host.chunk_host[0] == source_chunks[0] && b.state.host.chunk_host[1] != source_chunks[1] &&
@@ -799,12 +820,6 @@ void shared_snapshots() {
           !pool.reserve(lane_a, cells, *snapshot.pool_prefix(), branch) &&
           pool.can_reserve(lane_a, cells, *matched.pool_prefix(), branch, {snapshot.pool_prefix()}),
           "the continuation fits only after a full old-branch spill");
-    namespace fs = std::filesystem;
-    const auto file = fs::temp_directory_path() /
-        ("strata-kv-slice-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    const SessionFileIdentity id{1, 2};
-    uint64_t bytes = 0;
-    check(session_file_write(file, snapshot, id, bytes, err), "keep the old branch on disk before releasing blocks");
     snapshot = {};
     check(pool.reserve(lane_a, cells, *matched.pool_prefix(), branch) &&
           conversation_snapshot_restore_prefix(matched, branch, lane_a, g, nullptr, err) == ConversationRestore::restored,

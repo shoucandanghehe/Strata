@@ -33,8 +33,8 @@ inline void segment_free(void* p, size_t bytes) noexcept {
 }
 }   // namespace conversation_buffer_detail
 
-// Snapshot-owned segments, optionally preceded by immutable host KV chunks.
-// Only the private segments use the SegmentPool; the prefix owner pins the aliases.
+// Snapshot-owned segments, optionally preceded by immutable host KV chunks, or a wholly borrowed buffer.
+// Only the private segments use the SegmentPool; shared aliases are pinned, borrowed aliases are not.
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
@@ -75,6 +75,14 @@ public:
         alias_chunk_bytes_ = chunk_bytes;
         aliases_ = std::move(chunks);
         alias_owner_ = std::move(owner);
+    }
+    // Replace the whole buffer with chunks in logical order covering exactly `bytes` (the last may be short).
+    // The caller keeps them alive. As with a shared prefix, a later write materializes the aliased bytes.
+    void borrow_chunks(std::vector<const uint8_t*> chunks, size_t chunk_bytes, size_t bytes) {
+        *this = ConversationBuffer{};
+        aliases_ = std::move(chunks);
+        alias_chunk_bytes_ = chunk_bytes;
+        alias_bytes_ = bytes;
     }
     void drop_shared_prefix() {
         std::vector<const uint8_t*>().swap(aliases_);
