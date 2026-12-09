@@ -6849,7 +6849,15 @@ bool Verifier::run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos
     SessionState* const main = ss_;
     const auto sampling = sampling_;
     const int32_t* const history = hist_d_;
-    ss_ = slots_[(size_t) slot];
+    SessionState& lane = *slots_[(size_t) slot];
+    // The PLE table, weights and workspace are shared; the token window and history belong to the slot.
+    if (main->ple.table != nullptr && lane.ple.table == nullptr) {
+        lane.ple = main->ple;
+        lane.ple.hist = lane.ple_hist;
+        lane.ple.prev = lane.ple_prev;
+        lane.ple.token = &lane.ple_token;
+    }
+    ss_ = &lane;
     // Keep BGEN's row sampler, including its per-slot bias, penalty tail and position-based seed.
     sampling_.greedy = true;
     sampling_.logit_bias = nullptr;
