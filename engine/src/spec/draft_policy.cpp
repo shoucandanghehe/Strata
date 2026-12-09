@@ -626,6 +626,13 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     return p;
 }
 
+DraftPolicy::Pick DraftPolicy::choose_suffix(int t_draft, std::span<const int32_t> lookup, int match,
+                                             std::optional<int32_t> first_draft, int pad_cap) const {
+    if (lookup.empty() || (first_draft && lookup.front() != *first_draft))
+        return {false, std::clamp(t_draft, 1, max_t_)};
+    return choose(t_draft, (int) lookup.size(), match, pad_cap);
+}
+
 bool DraftPolicy::explore_ok() const {
     const double age = busy_age_ < 0.0 ? 0.0 : busy_age_;
     if (age <= CostLearner::kFreshS) return true;     // a fresh round: it counts on every machine

@@ -29,6 +29,8 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -201,6 +203,9 @@ public:
     /// pad_cap > 0 (learning, a deterministic proposal): a window may be longer than the proposal, up to pad_cap drafts, its extra rows filler
     /// that the verifier will most likely reject; only a learning stretch asks for one (see explore below).
     Pick choose(int t_mtp, int lookup_k, int match, int pad_cap = 0) const;
+    /// A deterministic lookup competes on cost only if it agrees with the active drafter's first token, when available.
+    Pick choose_suffix(int t_draft, std::span<const int32_t> lookup, int match,
+                       std::optional<int32_t> first_draft, int pad_cap = 0) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
     /// The round of a window run for its size's sake (Pick::pad > 0): its time goes to the learner and the cost of that size, its outcome to no statistic.

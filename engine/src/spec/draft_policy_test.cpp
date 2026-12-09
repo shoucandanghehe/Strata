@@ -66,6 +66,12 @@ int main() {
         check(p.lookup_rate(30) > 0.9, "accepted long-match drafts: their rate rises above 0.9");
         const DraftPolicy::Pick k = p.choose(4, 5, 30);
         check(k.lookup && k.t == 6, "accepted long matches: the full lookup window is taken");
+        const int32_t lookup[] = {47, 2, 3, 5, 7};
+        const auto mismatch = p.choose_suffix(4, lookup, 30, 48);
+        check(!mismatch.lookup && mismatch.t == 4, "long lookup cannot displace a disagreeing draft");
+        const auto agree = p.choose_suffix(4, lookup, 30, 47);
+        check(agree.lookup && agree.t == 6, "agreeing lookup uses the profitable window");
+        check(!p.choose_suffix(4, lookup, 4, 47).lookup, "agreement alone cannot displace a better draft");
         check(!p.choose(4, 5, 4).lookup, "buckets are separate: short matches still not taken");
         check(p.choose(4, 20, 30).t <= 6, "never beyond the window cap");
     }
