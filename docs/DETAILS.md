@@ -1335,6 +1335,8 @@ measured. "Exact" means the 10-prompt and 4K/20K identity gate with the switch o
 
 `STRATA_ATTN_PF=1` adds exact K/V prefetch to `STRATA_ATTN_DAILY` on sm_86 CUDA for INT8 KV and decode windows
 of up to 16 rows. The selected cells and accumulation order stay the same. The switch defaults to off.
+NVIDIA source builds disable NVCC split compilation for `qsa_decode_attn.cu`: on an RTX 3080 with CUDA 13.3 it
+increased stack traffic and slowed this attention path. Other files can still build in parallel.
 
 `STRATA_DEQUANT_WIDE` (wide dequantization of Q4_K, Q5_K, Q6_K and IQ4_XS for the prompt's dense weights) is on by default on
 sm_86 and sm_61, bit-exact. `STRATA_DEQUANT_WIDE=0` turns it off.

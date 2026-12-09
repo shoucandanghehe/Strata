@@ -107,6 +107,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+     AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3)
+    # NVCC split compilation leaves per-thread arrays on the stack in these decode kernels on sm_86.
+    set_property(SOURCE src/kernels/cuda/qsa_decode_attn.cu APPEND PROPERTY COMPILE_OPTIONS "--split-compile=1")
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
