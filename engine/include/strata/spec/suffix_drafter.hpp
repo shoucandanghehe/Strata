@@ -99,8 +99,9 @@ public:
 
 private:
     struct Slot {
-        uint64_t key = 0;             // n-gram hash + 1 (0 = empty)
+        uint64_t key = 0;             // n-gram hash
         uint32_t pos[WAYS] = {};      // end positions, most recent first
+        uint32_t generation = 0;     // occupied only in the drafter's current generation
         uint8_t n = 0;
     };
     struct ShadowState;
@@ -126,6 +127,7 @@ private:
     size_t last_hit_end_ = 0;
     size_t last_hit_cur_ = 0;
     bool has_cursor_ = false;
+    uint32_t generation_ = 1;
     std::unique_ptr<ShadowState> shadow_;
 };
 

@@ -114,6 +114,18 @@ void unit_tests() {
         int32_t out[4];
         check(d.propose(4, out) > 0, "propose after overflow of nominal capacity");
     }
+    {   // Reusing a slot for short requests leaves the full table available to each request.
+        SuffixDrafter d(3, 32, 32);
+        for (int r = 0; r < 8; ++r) {
+            for (int t = 0; t < 24; ++t) d.append(r * 32 + t);
+            d.reset();
+        }
+        const int32_t next[] = {1000, 1001, 1002, 1003, 1004, 1005, 1234, 5678, 1000, 1001, 1002, 1003, 1004, 1005};
+        d.append(next, sizeof(next) / sizeof(next[0]));
+        int32_t out[2] = {};
+        check(d.propose(2, out) == 2 && out[0] == 1234 && out[1] == 5678 && d.last_match() == 6,
+              "reset reclaims index slots for the next request");
+    }
     {
         // --lookup-chain: the match continues from the drafts appended to the history, which stays unchanged
         SuffixDrafter d(3, 32, 256);

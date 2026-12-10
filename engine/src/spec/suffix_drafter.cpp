@@ -772,8 +772,12 @@ void SuffixDrafter::observe(int proposed, int accepted) {
 
 void SuffixDrafter::reset() {
     hist_.clear();
-    std::fill(table_.begin(), table_.end(), Slot{});
-    std::fill(table6_.begin(), table6_.end(), Slot{});
+    // Invalidate occupied entries without touching the reserved table pages.
+    if (++generation_ == 0) {
+        std::fill(table_.begin(), table_.end(), Slot{});
+        std::fill(table6_.begin(), table6_.end(), Slot{});
+        generation_ = 1;
+    }
     last_match_ = 0;
     last_source_ = 0;
     last_hit_end_ = 0;
@@ -798,12 +802,14 @@ uint64_t SuffixDrafter::key6_at(size_t end) const {
 SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = tab[i];
-        if (s.key == key) return &s;
-        if (s.key == 0) {
+        if (s.generation != generation_) {
             if (!insert) return nullptr;
             s.key = key;
+            s.n = 0;
+            s.generation = generation_;
             return &s;
         }
+        if (s.key == key) return &s;
     }
     return nullptr;                                         // table full: the history outgrew its capacity
 }
