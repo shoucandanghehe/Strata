@@ -19139,6 +19139,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: request %d not parked (host allocation failed)\n", sl.client);
             }
         };
+#if defined(STRATA_HAVE_DFLASH2)
+        const size_t df2_prefill_tap_stride = batch_df2 && n_stages == 1 && ver.tapping_chain()
+            ? (size_t) ver.tap_total() * g.n_embd : 0;
+#endif
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -19578,8 +19582,11 @@ int main(int argc, char** argv) {
                         }
                         auto& d = *slot_df2[(size_t) b];
                         d.note_rows(tok + first[t], k, pos[first[t]]);
-                        if (!ver.gather_taps(d.landing(), d.device(), first[t], k, 0, d.stream(), err) ||
-                            !d.context(d.landing(), k, pos[first[t]], err)) {
+                        // context() consumes the taps before the verifier can reuse its buffer.
+                        const bool direct = df2_prefill_tap_stride != 0 && ver.device() == d.device();
+                        const float* taps = direct ? ver.tap_dev() + first[t] * df2_prefill_tap_stride : d.landing();
+                        if ((!direct && !ver.gather_taps(d.landing(), d.device(), first[t], k, 0, d.stream(), err)) ||
+                            !d.context(taps, k, pos[first[t]], err)) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
                         }
