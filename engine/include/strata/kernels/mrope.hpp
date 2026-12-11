@@ -27,6 +27,25 @@ namespace strata::kernels {
 void mrope_table_set(const int32_t* device_table);
 const int32_t* mrope_table();
 
+/// Select a table for launches or graph capture on the current device, then restore the previous table.
+/// Keep that device current through destruction. Passing nullptr leaves the table untouched.
+class MropeTableScope {
+public:
+    explicit MropeTableScope(const int32_t* table) : active_(table != nullptr) {
+        if (active_) {
+            previous_ = mrope_table();
+            mrope_table_set(table);
+        }
+    }
+    ~MropeTableScope() { if (active_) mrope_table_set(previous_); }
+    MropeTableScope(const MropeTableScope&) = delete;
+    MropeTableScope& operator=(const MropeTableScope&) = delete;
+
+private:
+    bool active_;
+    const int32_t* previous_ = nullptr;
+};
+
 /// #280, opt-in (STRATA_ROPE_TABLE=1): the rotation angles, 32 pairs of a 64-wide rotary slice, from the session's
 /// float64 table (build_rope_table, [max_pos][32] cos and sin in VRAM, the rope scaling inside) of the CURRENT
 /// device.  With it the rope kernels rotate by the table's exact angles; without it they compute pos * powf(...) with cosf/sinf, which under

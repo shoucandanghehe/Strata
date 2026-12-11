@@ -57,6 +57,7 @@ struct QsaIndexerAppendGroups {
         int64_t max_cells;
         int first;
         int ntok;
+        const int32_t* mrope = nullptr;  ///< per-slot [cells][3] table; null uses the current device table
     } group[kMax]{};
     int ng = 0;
 };

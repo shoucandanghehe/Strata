@@ -86,6 +86,7 @@ bool nv8211_batch_wide() {
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -2678,6 +2679,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             g.max_cells = sx.max_cells;
                             g.first = first - tb;
                             g.ntok = t - first;
+                            g.mrope = slot_mrope(brow_[first]);
                         }
                         if (ok) {
                             native_qsa_indexer_append_groups(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos,
@@ -2697,6 +2699,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             t = run_end(first, te, slot_runs && !g_no_batch_kv);
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
                             const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            const MropeTableScope mrope(batch_rec_ ? slot_mrope(brow_[first]) : nullptr);
                             if (t - first > 1)   // a slot's rows: one launch (slot_runs)
                                 native_qsa_indexer_append_steps(idx_raw + first * ID, step_ + first * kStepCount + kStepPos,
                                                                 kStepCount, t - first, 0, (const float*) wikn->data, EPS,
@@ -6110,6 +6113,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
+void Verifier::set_slot_mrope(const int32_t* device_arena, int32_t stride) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    slot_mrope_arena_ = device_arena;
+    slot_mrope_stride_ = device_arena ? stride : 0;
+#else
+    (void) device_arena;
+    (void) stride;
+#endif
+}
+
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
@@ -6122,7 +6135,11 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
-    const bool ok = record_window(S, cs_, rerr);
+    bool ok;
+    {
+        const strata::kernels::MropeTableScope mrope(slot_mrope_arena_);
+        ok = record_window(S, cs_, rerr);
+    }
     batch_rec_ = false;
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
@@ -6227,6 +6244,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                      TS, cs_);
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const MropeTableScope mrope(slot_mrope(rows[first]));
                     for (int u = first; u < t; ++u)
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
@@ -6406,6 +6424,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                         copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const MropeTableScope mrope(slot_mrope(rows[first]));
                         for (int u = first; u < t; ++u)
                             native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
                                                       commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
@@ -6787,11 +6806,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+        // Only the RoPE inputs name cells in the multi-slot arena; steps and commits still name local cells.
+        const int32_t rope_cell = (int32_t) (pos[t] + (int64_t) rows[t] * slot_mrope_stride_);
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_cell;
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_cell;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_cell;
     }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
@@ -6846,6 +6867,8 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+    const OnDevice on_device(slot_mrope_arena_ ? device_ : -1);
+    const strata::kernels::MropeTableScope mrope(slot_mrope(slot));
     SessionState* const main = ss_;
     const auto sampling = sampling_;
     const int32_t* const history = hist_d_;
@@ -6877,6 +6900,8 @@ bool Verifier::run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos
 }
 
 bool Verifier::commit_solo_slot(int slot, int n_keep, std::string& err) {
+    const OnDevice on_device(slot_mrope_arena_ ? device_ : -1);
+    const strata::kernels::MropeTableScope mrope(slot_mrope(slot));
     SessionState* const main = ss_;
     ss_ = slots_[(size_t) slot];
     const bool ok = commit(n_keep, err);

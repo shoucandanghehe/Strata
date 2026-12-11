@@ -13,6 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -25,7 +26,7 @@ from strata_cli.client import Endpoint
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
-FAKE_BATCH = r'''import queue, sys, threading, time
+FAKE_BATCH = r'''import json, queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
@@ -38,6 +39,7 @@ BDONE_MS = " 0.0" if "--zero-bdone-ms" in args else " 1.0"
 # slot: DONE (0 generated) and BADM <slot> 1 at once, every token of the reply a BT, BDONE ... read=<ms>
 SR = "--slotread" in args
 DYN = "--dynamic-prefix-cache" in args
+VISION = "--dynamic-slot-vision" in args
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
 meta = {}            # slot -> [the request's prompt, the tokens it emitted, whether it was read in the slot]
 lines, stop = queue.Queue(), threading.Event()
@@ -53,7 +55,8 @@ threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
       (" slot_read=1" if SR or DYN else "") +
-      (" dynamic_kv_slots=1 dynamic_prefix_cache=1" if DYN else ""), flush=True)
+      (" dynamic_kv_slots=1 dynamic_prefix_cache=1" if DYN else "") +
+      (" dynamic_slot_vision=1" if VISION else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -78,6 +81,8 @@ def window():        # one batch window: every active slot one token
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
     processed = len(active)
+    if VISION and log and processed > 1:
+        log.write("WINDOW " + " ".join(str(b) for b in sorted(active)) + "\n"); log.flush()
     for b in sorted(active):
         left, max_new, produced = active[b]
         if b in nf_slots and produced >= 2:
@@ -129,10 +134,14 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
-    if line.startswith(("GEN ", "BGEN ")):
+    if line.startswith(("GEN ", "BGEN ", "GENI ", "BGENI ")):
         f = line.split()
-        slot = int(f[1]) if f[0] == "BGEN" else None
-        max_new = int(f[2] if f[0] == "BGEN" else f[1])
+        batched = f[0] in ("BGEN", "BGENI")
+        slot = int(f[1]) if batched else None
+        max_new = int(f[2] if batched else f[1])
+        if f[0] == "BGENI" and DYN and not VISION:
+            print("ERR BGENI: dynamic vision is unsupported", flush=True)
+            continue
         ids = f[-1].split(",")
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # #1059: refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
@@ -147,8 +156,12 @@ while True:
             continue
         if log:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}" + (" sr" if "slot_read=1" in f else "") + "\n"); log.flush()
+            if f[0] in ("GENI", "BGENI"):
+                with open(f[-2], "rb") as image:
+                    log.write("IMAGE " + json.dumps([f, image.read().hex()]) + "\n")
+                    log.flush()
         pb = bytes(int(x) & 255 for x in ids)
-        mark = b"NFSOLO" if f[0] == "GEN" else b"NFADMIT"
+        mark = b"NFSOLO" if slot is None else b"NFADMIT"
         if mark in pb and mark not in fired:
             fired.add(mark)
             print(f"DONE 0 {len(ids)} 5.0 0.0 nonfinite 0 0 0", flush=True)
@@ -637,8 +650,9 @@ class FakeEngineCase(unittest.TestCase):
         if getattr(self, "tmp", None):
             self.tmp.cleanup()
 
-    def chat(self, text, max_tokens=64):
-        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none"}
+    def chat(self, text, max_tokens=64, **extra):
+        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
+                "reasoning_effort": "none", **extra}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -685,6 +699,80 @@ class FakeEngineCase(unittest.TestCase):
         go(second)
         a.join(30)
         return res
+
+
+class DynamicVision(FakeEngineCase):
+    """Only an engine advertising dynamic image slots admits image requests alongside other work."""
+
+    def start_vision(self, *flags):
+        self.start(2, more=("--dynamic-prefix-cache", *flags))
+        self.engine._model_eos_ids = {257}
+        directory = Path(self.tmp.name)
+        self.images = ["data:image/png;base64,YQ==", "data:image/png;base64,Yg=="]
+        self.keys = ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]
+        embeds = {}
+        for src, key, payload in zip(self.images, self.keys, (b"a", b"b")):
+            path = directory / f"{key}.sve"
+            path.write_bytes(payload)
+            embeds[src] = (path, 2)
+        self.svc.vision = mock.Mock(spec=["dir", "encode"], dir=directory)
+        self.svc.vision.encode.side_effect = embeds.__getitem__
+
+    def picture(self, index, text):
+        return [{"type": "image_url", "image_url": {"url": self.images[index]}},
+                {"type": "text", "text": text}]
+
+    def trace(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def wait_for_admission(self, command):
+        from serve.test_stream_ownership import wait_until  # its fake engine is defined in this module
+        self.assertTrue(wait_until(lambda: any(line.startswith(command + " ") for line in self.trace())))
+
+    def image_commands(self):
+        return [json.loads(line.removeprefix("IMAGE ")) for line in self.trace() if line.startswith("IMAGE ")]
+
+    def test_advertised_image_slots_admit_and_decode_together(self):
+        self.start_vision("--dynamic-slot-vision")
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.chat, self.picture(0, "LONGREPLY first"), strata_priority="high")
+            self.wait_for_admission("BGENI")
+            second = pool.submit(self.chat, self.picture(1, "second"))
+            replies = [future.result() for future in (first, second)]
+        self.assertEqual([r["choices"][0]["message"]["content"] for r in replies],
+                         ["ok, " + "la " * 15 + "done.", "ok, done."])
+        commands = self.image_commands()
+        self.assertEqual(len(commands), 2)
+        self.assertEqual([cmd[0] for cmd, _ in commands], ["BGENI", "BGENI"])
+        self.assertEqual([payload for _, payload in commands], ["61", "62"])
+        slots = {cmd[1] for cmd, _ in commands}
+        self.assertEqual(len(slots), 2)
+        self.assertIn("WINDOW " + " ".join(sorted(slots)), self.trace())
+        files = {cmd[-2] for cmd, _ in commands}
+        self.assertEqual(len(files), 2)
+        for index, (cmd, _) in enumerate(commands):
+            self.assertIn(f"img_keys={self.keys[index]}", cmd[3:-2])
+            self.assertIn("slot_read=1", cmd[3:-2])
+            self.assertEqual("priority=1" in cmd[3:-2], index == 0)
+            self.assertFalse(Path(cmd[-2]).exists())
+
+    def test_legacy_dynamic_engine_waits_for_active_slot_then_uses_geni(self):
+        self.start_vision()
+        with ThreadPoolExecutor(2) as pool:
+            text = pool.submit(self.chat, "LONGREPLY first")
+            self.wait_for_admission("BGEN")
+            image = self.chat(self.picture(0, "second"), strata_priority="high")
+            self.assertEqual(text.result()["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertEqual(image["choices"][0]["message"]["content"], "ok, done.")
+        admissions = [line.split() for line in self.trace() if not line.startswith("IMAGE ")]
+        self.assertEqual([fields[0] for fields in admissions], ["BGEN", "GENI"])
+        self.assertEqual(admissions[1][3], "0", "the text slot ended before GENI")
+        (cmd, payload), = self.image_commands()
+        self.assertIn(f"img_keys={self.keys[0]}", cmd[2:-2])
+        self.assertNotIn("slot_read=1", cmd)
+        self.assertNotIn("priority=1", cmd)
+        self.assertEqual(payload, "61")
+        self.assertFalse(Path(cmd[-2]).exists())
 
 
 class BatchLegAccounting(FakeEngineCase):

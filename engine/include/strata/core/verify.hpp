@@ -313,6 +313,9 @@ public:
     // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
+    /// CUDA only. Register stable device [physical slot][stride cells][3] storage before slot graph capture.
+    /// Stride covers a slot's context; flattened cell indices fit int32_t. The caller owns the arena through replay.
+    void set_slot_mrope(const int32_t* device_arena, int32_t stride);
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err);
@@ -546,6 +549,11 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    const int32_t* slot_mrope_arena_ = nullptr;
+    int32_t slot_mrope_stride_ = 0;
+    const int32_t* slot_mrope(int slot) const {
+        return slot_mrope_arena_ ? slot_mrope_arena_ + (size_t) slot * slot_mrope_stride_ * 3 : nullptr;
+    }
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]

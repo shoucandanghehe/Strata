@@ -255,9 +255,9 @@ public:
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Read at most `chunk()` rows into a bound single-GPU slot with the same layout as the main session.
-    /// Reuses the prompt workspace and prepared tap staging while the other slots are idle.
+    /// Reuses the prompt workspace; embeddings, when present, are indexed by absolute cell.
     bool run_slot_chunk(core::SessionState& session, const int64_t* tokens, int64_t n, int64_t pos0,
-                        bool block_input, const decltype(on_taps)& taps, std::string& err);
+                        bool block_input, const decltype(on_taps)& taps, const float* const* embeddings, std::string& err);
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
@@ -403,6 +403,7 @@ private:
         core::SessionState& session;
         bool block_input;
         const decltype(on_taps)& taps;
+        const float* const* embeddings;
     };
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot = nullptr);
     bool drain_pipeline(std::string& err);

@@ -2338,9 +2338,10 @@ class StrataEngine:
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
         want_lp = top_logprobs(sampling or {}) is not None
-        dynamic = bool((getattr(self, "info", None) or {}).get("dynamic_kv_slots"))
-        exclusive = dynamic and (bool(embeddings) or want_lp)
-        slot_prefix_cache = dynamic and not exclusive and bool(self.info.get("dynamic_prefix_cache"))
+        info = getattr(self, "info", None) or {}
+        dynamic = bool(info.get("dynamic_kv_slots"))
+        exclusive = dynamic and (want_lp or (bool(embeddings) and info.get("dynamic_slot_vision") != 1))
+        slot_prefix_cache = dynamic and not exclusive and bool(info.get("dynamic_prefix_cache"))
         priority = " priority=1" if dynamic and (sampling or {}).get("strata_priority") == "high" else ""
         if want_lp:
             cancel._strata_lp_lines = LPLines(cancel)
@@ -2573,8 +2574,11 @@ class StrataEngine:
                         sq[slot].get_nowait()
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
-                    head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
-                            else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}{priority}")
+                    if embeddings:
+                        dynamic_keys = sr + priority if dynamic else ""
+                        head = f"BGENI {slot} {left}{leg_keys()}{pf}{dynamic_keys} {embeddings}"
+                    else:
+                        head = f"BGEN {slot} {left}{leg_keys()}{pf}{sr}{priority}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": began, "first_token": None}

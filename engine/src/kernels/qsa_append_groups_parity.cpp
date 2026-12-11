@@ -1,5 +1,6 @@
 // Compare grouped append with serial slot appends, including mapped host KV, shared chunks and missing pages.
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
@@ -61,6 +62,12 @@ int main() {
         float* raw = managed<float>(16 * 128); float* gamma = managed<float>(128);
         int32_t* step = managed<int32_t>(16 * k::kStepCount);
         for (int i = 0; i < 128; ++i) gamma[i] = 0.8f + i * 0.001f;
+        int32_t* positions = scenario == 1 ? managed<int32_t>((size_t) count * 16 * 3) : nullptr;
+        if (positions)
+            for (int i = 0; i < count; ++i)
+                for (int pos = 0; pos < 16; ++pos)
+                    for (int axis = 0; axis < 3; ++axis)
+                        positions[(i * 16 + pos) * 3 + axis] = i * 9 + pos + axis;
         for (int round = 0; round < 3; ++round) {
             for (int row = 0; row < 16; ++row) {
                 for (int x = 0; x < width; ++x) { kc[row*width+x] = std::sin(float(row*width+x+round)*0.017f); vc[row*width+x] = std::cos(float(row*width+x+round)*0.019f); }
@@ -78,6 +85,8 @@ int main() {
                 const int n = scenario == 0 ? 1 : mixed[i];
                 const bool mirror = shared_host || (i % 2) != 0;
                 auto rh = ref[i]->host();
+                const auto* rope = positions ? positions + i * 16 * 3 : nullptr;
+                const k::MropeTableScope mrope(rope);
                 for (int j = 0; j < n; ++j) {
                     const int row = first + j;
                     k::kv_append_q8_step(ref[i]->kq, ref[i]->vq, ref[i]->ks, ref[i]->vs, ref[i]->table,
@@ -94,6 +103,7 @@ int main() {
                     g.host.chunk = chunks[i]; g.host.chunk_shift = 1;
                 }
                 auto& x = ig.group[ig.ng++]; x.buffers=got[i]->idx; x.max_cells=16; x.first=first; x.ntok=n;
+                x.mrope = rope;
                 first += n;
             }
             cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
@@ -110,6 +120,11 @@ int main() {
             if (graph) ck(cudaGraphDestroy(graph));
             for (int i = 0; i < count; ++i) {
                 bool equal = compare(*ref[i], *got[i], qn, sn, !shared_host && (i % 2) != 0);
+                if (positions) {
+                    const int completed = ((round + 1) * mixed[i]) / s.idx_block;
+                    const int block_pos = completed > 0 ? (completed - 1) * s.idx_block : 0;
+                    equal = equal && *got[i]->idx.block_pos == block_pos;
+                }
                 if (shared_host)
                     for (int c = 0; c < 2; ++c) {
                         const size_t q = c * qn / 2, pq = chunks[i][c] * qn / 2;
@@ -124,6 +139,7 @@ int main() {
                 }
             }
         }
+        if (positions) ck(cudaFree(positions));
     }
     std::puts("qsa_append_groups_parity OK");
 }

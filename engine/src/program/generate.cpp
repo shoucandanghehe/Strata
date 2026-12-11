@@ -17414,8 +17414,43 @@ int main(int argc, char** argv) {
         if (o.elastic_slot_vram)
             std::fprintf(stderr, "strata serve: elastic slot VRAM: map request-sized indexes and return idle KV windows\n");
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-        const bool slot_chunk_prefill = dynamic_pool && o.no_prefill_borrow && borrow == nullptr &&
+        const bool slot_prefill_workspace = dynamic_pool && o.no_prefill_borrow && borrow == nullptr;
+        const bool slot_chunk_prefill = slot_prefill_workspace &&
             strata::program::batch_groups::switch_on(std::getenv("STRATA_SLOT_CHUNK_PREFILL"));
+#endif
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        const bool dynamic_slot_vision = slot_prefill_workspace && o.vision;
+#else
+        const bool dynamic_slot_vision = false;
+#endif
+        const int64_t slot_mrope_stride = o.max_context + strata::kernels::kVerifyMaxT;
+        std::unique_ptr<int32_t, decltype(&cudaFree)> slot_mrope(nullptr, cudaFree);
+        std::vector<int32_t> slot_mrope_identity;
+        std::vector<size_t> slot_mrope_dirty;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (dynamic_slot_vision) {
+            if (slot_mrope_stride > INT32_MAX / o.batch) {
+                std::fprintf(stderr, "strata serve: image positions for the batch slots exceed int32\n");
+                return 1;
+            }
+            const size_t entries = (size_t) slot_mrope_stride * 3;
+            int32_t* arena = nullptr;
+            if (cudaMalloc((void**) &arena, entries * (size_t) o.batch * sizeof(int32_t)) != cudaSuccess) {
+                std::fprintf(stderr, "strata serve: cannot allocate batch image positions\n");
+                return 1;
+            }
+            slot_mrope.reset(arena);
+            slot_mrope_identity.resize(entries);
+            for (size_t i = 0; i < entries; ++i) slot_mrope_identity[i] = (int32_t) (i / 3);
+            for (int b = 0; b < o.batch; ++b)
+                if (cudaMemcpy(arena + entries * (size_t) b, slot_mrope_identity.data(),
+                               entries * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: cannot initialize batch image positions\n");
+                    return 1;
+                }
+            slot_mrope_dirty.resize((size_t) o.batch);
+            ver.set_slot_mrope(arena, (int32_t) slot_mrope_stride);
+        }
 #endif
         // STRATA_SLOT_READ (opt-in, #5864, off until the two-card measurement: =1): the pipelined groups can read a
         // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
@@ -17494,6 +17529,7 @@ int main(int argc, char** argv) {
                                        " batch_groups=" + std::to_string(o.batch_groups) +
                                        (dynamic_pool ? " dynamic_kv_slots=1" : "") +
                                        (dynamic_prefix_cache ? " dynamic_prefix_cache=1" : "") +
+                                       (dynamic_slot_vision ? " dynamic_slot_vision=1" : "") +
                                        (o.kv_share_prefix ? " kv_share_prefix=1" : "") +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
@@ -18048,6 +18084,11 @@ int main(int argc, char** argv) {
                         (long long) (free_b >> 20), (long long) o.prefill_chunk, extra.c_str());
             return true;
         };
+        struct SlotVision {
+            std::vector<float> embeddings;
+            std::vector<const float*> rows;
+            std::vector<int32_t> positions;
+        };
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
@@ -18113,6 +18154,8 @@ int main(int argc, char** argv) {
             // checkpoint the read still takes (-1: none); rd_n, rd_w, rd_t0, rd_ms: what it read, in how many windows,
             // since when, and how long it took (BDONE's read=).
             std::vector<int32_t> rd;
+            std::unique_ptr<SlotVision> vision;
+            std::vector<ImgKey> imgs;
             size_t rd_at = 0;
             bool rd_on = false;
             int w_rd = 0, w_rd_x = 0, fly = 0;
@@ -18452,15 +18495,15 @@ int main(int argc, char** argv) {
                 donor = &disk;
             } else {
 #ifdef STRATA_WITH_LOOP
-                match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, {}, sl.cvec, sl.loop_key);
+                match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, sl.imgs, sl.cvec, sl.loop_key);
 #else
-                match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, {}, sl.cvec);
+                match = kv_pool.sharing() ? sl.cache_match : conversations.best(sl.rd, sl.imgs, sl.cvec);
 #endif
                 if (match.tokens == 0) return true;
                 donor = kv_pool.sharing() ? sl.cache_donor.get() : conversations.find(match.serial);
             }
             const auto matches = [&](const ConvCheckpoint& c) {
-                return strata::core::conversation_prefix(c, sl.rd, {}) == match.tokens;
+                return strata::core::conversation_prefix(c, sl.rd, sl.imgs) == match.tokens;
             };
             const ConvCheckpoint* at = &donor->live;
             if (!match.live) {
@@ -18561,6 +18604,7 @@ int main(int argc, char** argv) {
             if (!snapshot_room(bytes)) return false;
             auto image = std::make_unique<ExecutionImage>();
             image->target.ids = sl.ids;
+            image->target.imgs = imgs_below(sl.imgs, sl.p);
             if (!strata::core::conversation_checkpoint_save(image->target, session, g, err)) return false;
             strata::core::conversation_checkpoint_join(image->target.gdn.data());
             image->index.resize((size_t) session.qsa_alloc);
@@ -18637,6 +18681,17 @@ int main(int argc, char** argv) {
                 draft.clear_deferred();
                 if (dynamic_prefix_cache && !nan_flush && !restore_dynamic_prefix(logical.state, session, draft)) return false;
                 if (logical.state.reused == 0) strata::core::session_zero(session, g, nullptr, ver.stream());
+            }
+            if (slot_mrope) {
+                const auto* vision = logical.state.vision.get();
+                const auto& positions = vision ? vision->positions : slot_mrope_identity;
+                const size_t entries = vision ? positions.size() : slot_mrope_dirty[b];
+                if (entries != 0) {
+                    auto* lane = slot_mrope.get() + (size_t) slot_mrope_stride * 3 * b;
+                    const auto code = cudaMemcpy(lane, positions.data(), entries * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    if (code != cudaSuccess) { err = cudaGetErrorString(code); return false; }
+                    slot_mrope_dirty[b] = vision ? std::max(entries, slot_mrope_dirty[b]) : 0;
+                }
             }
             ver.set_slot_sampling((int) b, logical.state.sampling);
             if (!ver.set_slot_logit_bias((int) b, logical.state.bias, err)) return false;
@@ -19085,6 +19140,7 @@ int main(int argc, char** argv) {
                 }
                 ConvCheckpoint c;
                 c.ids = sl.ids;
+                c.imgs = imgs_below(sl.imgs, sl.p);
                 const bool saved = strata::core::conversation_checkpoint_save(c, session, g, err);
                 strata::core::conversation_checkpoint_join(c.gdn.data());
                 if (saved) {
@@ -19143,6 +19199,9 @@ int main(int argc, char** argv) {
         const size_t df2_prefill_tap_stride = batch_df2 && n_stages == 1 && ver.tapping_chain()
             ? (size_t) ver.tap_total() * g.n_embd : 0;
 #endif
+        const auto needs_image_prefill = [](const BSlot& sl) {
+            return sl.vision && sl.rd_on && sl.rd_at < sl.rd.size();
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -19156,7 +19215,16 @@ int main(int argc, char** argv) {
             // K/V goes back to the pool for the others.
             for (int b = 0; b < (int) bs.size(); ++b) {
                 BSlot& sl = bs[(size_t) b];
-                if (!sl.active || pool_reserve(*bslot_ss[0][(size_t) b], sl.p + strata::kernels::kVerifyMaxT, -1, sl.p))
+                if (sl.active && sl.stop && needs_image_prefill(sl)) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.rd_t0).count();
+                    std::printf("BDONE %d 0 cancel 0.0 read=%.1f%s\n", client_of(b), ms, dynamic_read_stats(sl).c_str());
+                    std::fflush(stdout);
+                    sl = BSlot{};
+                    kv_pool.release(*bslot_ss[0][(size_t) b]);
+                    pool_report();
+                }
+                if (!sl.active || needs_image_prefill(sl) ||
+                    pool_reserve(*bslot_ss[0][(size_t) b], sl.p + strata::kernels::kVerifyMaxT, -1, sl.p))
                     continue;
                 std::fprintf(stderr, "strata batch: KV pool full: slot %d ends at %lld tokens\n", b, (long long) sl.p);
                 std::printf("BDONE %d %lld pool %.1f%s\n", client_of(b), (long long) sl.produced,
@@ -19189,7 +19257,7 @@ int main(int argc, char** argv) {
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
-                    if (bs[b].active) act_ids[nact++] = (int) b;
+                    if (bs[b].active && !needs_image_prefill(bs[b])) act_ids[nact++] = (int) b;
                 nact_all = nact;
                 solo_verify = batch_solo_verify && nact == 1 && !in_prompt_read && !bs[(size_t) act_ids[0]].rd_on;
                 if (solo_verify && solo_draft_policy && act_ids[0] < (int) std::size(df2_extra)) {
@@ -19327,7 +19395,7 @@ int main(int argc, char** argv) {
             const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
-                if (!bs[(size_t) b].active) continue;
+                if (!bs[(size_t) b].active || needs_image_prefill(bs[(size_t) b])) continue;
                 const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
                 if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
@@ -19594,6 +19662,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const auto now = Clock::now();
+                    if (sl.vision) {
+                        std::vector<const float*>().swap(sl.vision->rows);
+                        std::vector<float>().swap(sl.vision->embeddings);
+                    }
                     sl.rd_ms = std::chrono::duration<double, std::milli>(now - sl.rd_t0).count();
                     sl.t0 = now;
                     sl.rd_on = false;
@@ -20829,6 +20901,9 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        size_t next_image_reader = 0;
+#endif
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -20853,16 +20928,26 @@ int main(int argc, char** argv) {
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-                    if (slot_chunk_prefill) {
+                    size_t b = bs.size();
+                    if (dynamic_slot_vision)
+                        for (size_t off = 0; off < bs.size(); ++off) {
+                            const size_t at = (next_image_reader + off) % bs.size();
+                            if (bs[at].active && !bs[at].stop && needs_image_prefill(bs[at])) { b = at; break; }
+                        }
+                    const bool image_chunk = b < bs.size();
+                    if (!image_chunk && slot_chunk_prefill) {
                         const auto reader = std::find_if(bs.begin(), bs.end(), [](const BSlot& s) { return s.active; });
                         if (reader != bs.end() && reader->rd_on && !reader->stop &&
-                            std::none_of(reader + 1, bs.end(), [](const BSlot& s) { return s.active; })) {
-                            auto& sl = *reader;
-                            const size_t b = (size_t) (reader - bs.begin());
-                            const int64_t n = std::min({sp.chunk(), (int64_t) (sl.rd.size() - sl.rd_at), sl.next_rd_cut() - sl.p});
-                            if (n > o.short_read && (!kv_pool.sharing() ||
-                                pool_reserve(*bslot_ss[0][b], sl.p + n, -1, sl.p))) {
-                                // Keep the final prompt token for the slot verifier and its sampler.
+                            std::none_of(reader + 1, bs.end(), [](const BSlot& s) { return s.active; }))
+                            b = (size_t) (reader - bs.begin());
+                    }
+                    if (b < bs.size()) {
+                        auto& sl = bs[b];
+                        auto& lane = *bslot_ss[0][b];
+                        const int64_t n = std::min({sp.chunk(), (int64_t) (sl.rd.size() - sl.rd_at), sl.next_rd_cut() - sl.p});
+                        if (n > (image_chunk ? 0 : o.short_read)) {
+                            if (!kv_pool.sharing() || pool_reserve(lane, sl.p + n, -1, sl.p)) {
+                                // The verifier samples from the final prompt row, which has no image embedding.
                                 std::vector<int64_t> tokens{sl.x};
                                 tokens.reserve((size_t) n);
                                 tokens.insert(tokens.end(), sl.rd.begin() + sl.rd_at, sl.rd.begin() + sl.rd_at + n - 1);
@@ -20870,7 +20955,7 @@ int main(int argc, char** argv) {
                                 auto taps = [&](const float* rows, int64_t count, int64_t pos, std::string& why) {
                                     return draft.context(rows, count, pos, why);
                                 };
-                                // Binding a new slot can enqueue its initial reset on the verifier stream.
+                                // The lane's initial reset or commit may be on the verifier stream.
                                 const auto ready = cudaStreamSynchronize((cudaStream_t) ver.stream());
                                 if (ready != cudaSuccess) {
                                     std::printf("ERR batch prompt: %s\n", cudaGetErrorString(ready));
@@ -20879,8 +20964,13 @@ int main(int argc, char** argv) {
                                 strata::core::progress_beat();
                                 auto& busy = strata::core::progress().busy;
                                 const bool was_busy = busy.exchange(true);
-                                const bool read_ok = sp.run_slot_chunk(*bslot_ss[0][b], tokens.data(), n, sl.p,
-                                                                       o.draft_tap_block, taps, err);
+                                bool read_ok;
+                                {
+                                    const strata::kernels::MropeTableScope rope(slot_mrope
+                                        ? slot_mrope.get() + (size_t) slot_mrope_stride * 3 * b : nullptr);
+                                    read_ok = sp.run_slot_chunk(lane, tokens.data(), n, sl.p, o.draft_tap_block, taps,
+                                                               image_chunk ? sl.vision->rows.data() : nullptr, err);
+                                }
                                 busy.store(was_busy);
                                 if (!read_ok) {
                                     std::printf("ERR batch prompt: %s\n", err.c_str());
@@ -20900,6 +20990,20 @@ int main(int argc, char** argv) {
                                 if (trace)
                                     std::fprintf(stderr, "strata trace: slot %d large prefill: %lld rows, through %lld\n",
                                                  client_of((int) b), (long long) n, (long long) sl.p);
+                                if (image_chunk) {
+                                    // Rotate image chunks and give ready text/decode lanes a window between them.
+                                    next_image_reader = (b + 1) % bs.size();
+                                    if (!batch_step()) return 1;
+                                }
+                                continue;
+                            }
+                            if (image_chunk) {
+                                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.rd_t0).count();
+                                std::printf("BDONE %d 0 pool 0.0 read=%.1f%s\n", client_of((int) b), ms, dynamic_read_stats(sl).c_str());
+                                std::fflush(stdout);
+                                sl = BSlot{};
+                                kv_pool.release(lane);
+                                pool_report();
                                 continue;
                             }
                         }
@@ -21017,7 +21121,7 @@ int main(int argc, char** argv) {
                 bool free = valid && b < (long) bs.size() && !bs[(size_t) b].active && !bs[(size_t) b].paused;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (dynamic_pool) {
-                    free = valid && !bimg &&
+                    free = valid && (!bimg || dynamic_slot_vision) &&
                         std::none_of(bs.begin(), bs.end(), [&](const auto& sl) { return sl.active && sl.client == b; }) &&
                         std::none_of(logical_slots.begin(), logical_slots.end(), [&](const auto& sl) { return sl.state.client == b; });
                     if (free) admit_client = (int) b;
@@ -21613,8 +21717,9 @@ int main(int argc, char** argv) {
             }
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            const bool in_slot_vision = geni && admit_client >= 0 && dynamic_slot_vision;
             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
-            const long long requested_new = bgen_rewritten && o.elastic_slot_vram ? admit_max_new : max_new;
+            const long long requested_new = bgen_rewritten && (o.elastic_slot_vram || in_slot_vision) ? admit_max_new : max_new;
             if (n < 0 || requested_new < 0 || o.max_context < 8 || n > o.max_context - 8 ||
                 requested_new > o.max_context - 8 - n) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
@@ -21628,26 +21733,34 @@ int main(int argc, char** argv) {
                 }
                 req_ckpt = 0;
             }
+            std::unique_ptr<SlotVision> slot_vision;
+            if (in_slot_vision) {
+                slot_vision = std::make_unique<SlotVision>();
+                slot_vision->positions.resize((size_t) (n + requested_new + strata::kernels::kVerifyMaxT) * 3);
+            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
-                row_ptr.assign((size_t) n, nullptr);
-                const int64_t cells = (int64_t) mrope_host.size() / 3;
+                auto& embeddings = slot_vision ? slot_vision->embeddings : img_rows;
+                auto& prompt_rows = slot_vision ? slot_vision->rows : row_ptr;
+                auto& positions = slot_vision ? slot_vision->positions : mrope_host;
+                prompt_rows.assign((size_t) n, nullptr);
+                const int64_t cells = (int64_t) positions.size() / 3;
                 if (n > cells) {
                     std::printf("ERR prompt (%lld tokens) exceeds position table (%lld)\n", (long long) n, (long long) cells);
                     continue;
                 }
                 auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
-                    mrope_host[(size_t) c * 3] = (int32_t) t;
-                    mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
-                    mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
+                    positions[(size_t) c * 3] = (int32_t) t;
+                    positions[(size_t) c * 3 + 1] = (int32_t) h;
+                    positions[(size_t) c * 3 + 2] = (int32_t) w;
                 };
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
-                    img_rows.clear();
+                    embeddings.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
                     while (f && ve.empty()) {
@@ -21660,9 +21773,9 @@ int main(int argc, char** argv) {
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
                         }
-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                        img_rows.resize(off + cnt);
-                        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
+                        const size_t off = embeddings.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                        embeddings.resize(off + cnt);
+                        if (std::fread(embeddings.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
                     }
                     if (f) std::fclose(f);
@@ -21678,7 +21791,7 @@ int main(int argc, char** argv) {
                             if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
-                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                                h = fnv1a(embeddings.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
@@ -21688,7 +21801,7 @@ int main(int argc, char** argv) {
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                            prompt_rows[(size_t) (i + j)] = embeddings.data() + im.off + (size_t) j * (size_t) g.n_embd;
                         }
                         i += im.n;
                         p += std::max(im.nx, im.ny);
@@ -21697,9 +21810,7 @@ int main(int argc, char** argv) {
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
-                tr("positions built", (long long) img_rows.size());
-                cudaDeviceSynchronize();
-                tr("device idle");
+                tr("positions built", (long long) embeddings.size());
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
                 auto upload_mrope = [&]() -> bool {
                     bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
@@ -21712,19 +21823,25 @@ int main(int argc, char** argv) {
                     }
                     return ok;
                 };
-                if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
+                if (!in_slot_vision) {
+                    cudaDeviceSynchronize();
+                    tr("device idle");
+                    if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
+                }
                 if (!ve.empty()) {
-                    // leave the table as the identity so the next text request is untouched
-                    for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
-                    mrope_identity = true;
+                    if (!in_slot_vision) {
+                        // Leave the main table as the identity so the next text request is untouched.
+                        for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+                        upload_mrope();
+                        mrope_identity = true;
+                    }
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
                     continue;
                 }
-                mrope_identity = !geni;
+                if (!in_slot_vision) mrope_identity = !geni;
             }
-            sp.embd_rows = geni ? row_ptr.data() : nullptr;
+            sp.embd_rows = geni && !in_slot_vision ? row_ptr.data() : nullptr;
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
@@ -21973,7 +22090,7 @@ int main(int argc, char** argv) {
                         }
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-            const bool cold_slot_read = slot_read_serial && req_slot_read && admit_slot >= 0 && !geni &&
+            const bool cold_slot_read = slot_read_serial && req_slot_read && admit_slot >= 0 && (!geni || in_slot_vision) &&
 #ifdef STRATA_WITH_LOOP
                                         (!dynamic_prefix_cache || want_loop_key == loop_key_cached) &&
 #endif
@@ -21982,7 +22099,7 @@ int main(int argc, char** argv) {
             const bool cold_slot_read = false;
 #endif
             if (admit_client >= 0 && !cold_slot_read) {
-                std::printf("ERR BGEN: dynamic KV slots require an in-place text prompt\n");
+                std::printf("ERR BGEN: dynamic KV slots require an in-place prompt\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -22048,6 +22165,11 @@ int main(int argc, char** argv) {
                 sl.max_new = admit_max_new;
                 sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, req_hold_n > 0);
                 sl.t0 = sl.rd_t0 = r0;
+                if (slot_vision) {
+                    sl.vision = std::move(slot_vision);
+                    sl.imgs = std::move(req_imgs);
+                    sl.img = true;
+                }
                 // Keep the complete rendered prompt for bind-time matching in cache-enabled dynamic slots.
                 const bool binds_prefix = dynamic_prefix_cache && admit_client >= 0;
                 sl.rd.assign(ids.begin() + (binds_prefix ? 0 : 1), ids.end());
@@ -22067,18 +22189,18 @@ int main(int argc, char** argv) {
 #endif
                         if (kv_pool.sharing()) {
 #ifdef STRATA_WITH_LOOP
-                            sl.cache_match = conversations.best(sl.rd, {}, sl.cvec, sl.loop_key);
+                            sl.cache_match = conversations.best(sl.rd, sl.imgs, sl.cvec, sl.loop_key);
 #else
-                            sl.cache_match = conversations.best(sl.rd, {}, sl.cvec);
+                            sl.cache_match = conversations.best(sl.rd, sl.imgs, sl.cvec);
 #endif
                             sl.cache_donor = conversations.lease(sl.cache_match.serial);
                             sl.cache_continuation = sl.cache_donor && !conversations.borrows(sl.cache_match);
                         }
                         if (spill.enabled() && spill_id) {
 #ifdef STRATA_WITH_LOOP
-                            const auto disk = spill.best(sl.rd, {}, sl.cvec, sl.loop_key);
+                            const auto disk = spill.best(sl.rd, sl.imgs, sl.cvec, sl.loop_key);
 #else
-                            const auto disk = spill.best(sl.rd, {}, sl.cvec);
+                            const auto disk = spill.best(sl.rd, sl.imgs, sl.cvec);
 #endif
                             const int64_t chunk = kv_pool.chunk_cells();
                             const int64_t private_cells = (cells + chunk - 1) / chunk * chunk;

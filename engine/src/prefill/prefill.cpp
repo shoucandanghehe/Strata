@@ -4449,8 +4449,8 @@ struct KvaTap {
 }  // namespace
 
 bool Prefill::run_slot_chunk(core::SessionState& session, const int64_t* tokens, int64_t n, int64_t pos0,
-                             bool block_input, const decltype(on_taps)& taps, std::string& err) {
-    const SlotChunk slot{session, block_input, taps};
+                             bool block_input, const decltype(on_taps)& taps, const float* const* embeddings, std::string& err) {
+    const SlotChunk slot{session, block_input, taps, embeddings};
     return run_impl(tokens, n, pos0, err, &slot);
 }
 
@@ -4468,7 +4468,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     auto ple = slot ? m.ss->ple : ss.ple;
     // The slot owns the history; the table, weights and scratch belong to this GPU.
     if (slot) ple.hist = ss.ple_hist;
-    const auto* embedding_rows = slot ? nullptr : embd_rows;
+    const auto* embedding_rows = slot ? slot->embeddings : embd_rows;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one

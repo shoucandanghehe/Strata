@@ -867,9 +867,10 @@ the end of the system prompt that every chat of a client shares, is kept for goo
 starts after it. A prompt of 2,048 tokens or more is also checkpointed at the end of its system prompt. Claude Code stamps its
 system prompt with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
 
-With dynamic KV slots, a chat that includes pictures also saves its latest state before freeing the request's memory.
-Follow-up requests reuse that prefix when the text and pictures still match.
-Dynamic text slots can also restore a longer matching prefix from the SSD cache. A RAM hit still shares completed
+On single-GPU CUDA, dynamic DFlash2 slots with `--no-prefill-borrow` also accept picture chats. Each request keeps its own
+image positions and uses the same RAM and SSD prefix matching as text. Image prompt chunks run in their slots, with
+verification windows for other requests between chunks. Follow-up requests reuse the prefix where both text and pictures match.
+Dynamic slots can restore a longer matching prefix from the SSD cache. A RAM hit still shares completed
 blocks when available. With `--kv-share-prefix` and `STRATA_SSD_POOL_DIRECT_READ=1`, the SSD reader fills private
 host KV blocks directly when the captured data fits the reservation. It checks the full file before the request uses
 the restored prefix. Larger captures use the regular restore path. The index and running model state are still

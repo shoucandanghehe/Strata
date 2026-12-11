@@ -137,7 +137,8 @@ __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stri
     const auto& g = groups.group[blockIdx.x];
     append_body<TAB>(raw + (size_t) g.first * D, pos + (size_t) g.first * pos_stride, pos_stride, g.ntok,
                      0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled, g.buffers.block_pos,
-                     (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                     g.mrope ? g.mrope : mtab, rt);
 }
 #endif  // !__HIPCC__
 
