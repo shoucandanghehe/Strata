@@ -105,7 +105,7 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
     // KV streaming: the host copy always, the VRAM page only if the block is resident
-    const long long page = (long long) table[pos / page_size];
+    const long long page = host.resident(table, pos / page_size);
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;

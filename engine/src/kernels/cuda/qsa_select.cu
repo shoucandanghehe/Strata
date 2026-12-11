@@ -2020,7 +2020,7 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
                                                         const float* __restrict__ q_idx,
                                                         const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
                                                         float* __restrict__ out, bool early_exit,
-                                                        const QsaScoreRows& srow) {
+                                                        const QsaScoreRows& srow, const QsaScoreGroups* pair = nullptr) {
     __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
     __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
     if (!early_exit)
@@ -2042,17 +2042,38 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     }
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    // Each run starts with the first position the window can overwrite. Don't count a chunk
+    // completed by that row (or a later proposal) as committed, even if its table id matches.
+    const int split = pair ? pair->first[1] : nq;
+    const int64_t committed = pair ? ((min((int) s_nkv[0], (int) s_nkv[split]) - 1) / R) >> pair->chunk_shift : 0;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
+        // The ordinary kernels pass a null pair. A pair's two runs share a warp, never a score.
         const bool own = srow.n > 0;
-        const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
-        const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+        const float4 kp = own || (pair && b >= s_nbid[split - 1]) ? float4{}
+                        : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4 kd = own || pair ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+        float4 kp1 = kp;
+        if (pair && b < s_nbid[nq - 1]) {
+            // Graph replay can change individual bindings (COW), including after a private chunk.
+            const int64_t c = b >> pair->chunk_shift;
+            const int32_t id = c < committed ? pair->chunk[0][c] : -1;
+            if ((unsigned) id >= (unsigned) pair->n_chunks || id != pair->chunk[1][c])
+                kp1 = *reinterpret_cast<const float4*>(pair->pooled[1] + b * IDX_DIM + lane * 4);
+        }
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
-                            : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            float4 k4;
+            if (pair) {
+                const float* spare = qi < split ? dead : pair->dead[1];
+                k4 = b == n_bid ? *reinterpret_cast<const float4*>(spare + lane * 4)
+                                : (qi < split ? kp : kp1);
+            } else if (own) {
+                k4 = b == n_bid ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
+                                : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            } else {
+                k4 = b == n_bid ? kd : kp;
+            }
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -2231,6 +2252,15 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
                             steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
                             early_exit, QsaScoreRows{});
 }
+
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_prefix_pair_kernel(
+    QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit) {
+    block_scores_multi_body(groups.pooled[0], groups.dead[0], q_idx, steps, groups.ntok[0] + groups.ntok[1],
+                            max_blocks, out, early_exit, {}, &groups);
+}
+#endif
 
 #if defined(__HIPCC__)
 // Optional gfx1100 port of PR1825 (14bf3215): same FP32 expression and reduction tree.
@@ -3105,6 +3135,21 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
     const dim3 grid(bx, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__)
+    static const bool scan = [] {
+        auto on = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && std::strcmp(v, "1") == 0;
+        };
+        return on("STRATA_V2") && on("STRATA_V2_QSA_SCAN") && on("STRATA_BATCH_QSA_STREAM_OPT");
+    }();
+    if (scan && groups.ng == 2 && groups.first[0] == 0 && groups.first[1] == groups.ntok[0] &&
+        groups.ntok[0] + groups.ntok[1] <= MQ && s.page_size == R && groups.n_chunks > 0 &&
+        groups.chunk[0] && groups.chunk[1] && groups.chunk[0] != groups.chunk[1]) {
+        block_scores_prefix_pair_kernel<<<bx, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores,
+                                                                         scores_early_exit());
+    } else
+#endif
     if (rows_env && max_ntok <= 4) {
         if (max_ntok == 1)
             block_scores_slot_groups_rows_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);

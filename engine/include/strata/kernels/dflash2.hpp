@@ -76,6 +76,18 @@ void df2_attention_chunk(int ck);
 /// prefer_tc: on CUDA sm_80+, run ncols <= 8 through the INT8 Tensor Core path (gemm_tc_kernel) so results are bitwise identical to ncols > 8 (gemm_batch_tc_kernel) across prefill, decode, and ring rebuild.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
+
+#if !defined(STRATA_USE_HIP)
+/// Two eight-column blocks, one load of each tiled Q4/Q8 weight. The second block has its own planes and destinations.
+void df2_gemm_pair(const Df2Mat* mats, float* const* second_out, int n, const void* aq, const float* ad,
+                   const void* bq, const float* bd, int n_in, void* stream);
+/// Pack two disjoint ranges of verifier taps directly into planar codes. Device layout: {first_count, first_row, second_row}.
+void df2_quant_pair(const float* taps, const int32_t* layout, int K, int rows, void* xq, float* xd, void* stream);
+struct Df2Ring { void* k; void* v; int64_t* tags; const int32_t* epoch; };
+/// A packed context projection writes only the owning slot's ring. Positions and rotary tables are already packed.
+void df2_kv_ring_pair(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                      Df2Ring a, Df2Ring b, const int32_t* split, int slots, int rows, int heads, float eps, void* stream);
+#endif
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// CUDA dMTP: quantize BF16 x[rows][K] into the same planar INT8 and scale arrays, zeroing rows up to ncols (K is a multiple of 32).

@@ -1,0 +1,203 @@
+#pragma once
+
+#include "strata/core/conversation_cache.hpp"
+#include "strata/core/serve_stop_bound.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace strata::program {
+
+struct SlotVision {
+    std::vector<float> embeddings;
+    std::vector<const float*> rows;
+    std::vector<int32_t> positions;
+};
+
+// Movable request state. No device pointer here identifies a physical execution lane.
+// A parked request keeps its identity, sampler, pending token, draft and prompt cursor.
+struct BSlot {
+    using Clock = std::chrono::steady_clock;
+    bool active = false, stop = false;
+    uint64_t req_gen = 0;   // also invalidates the suffix lookup index on a reused lane
+    int client = -1, priority = 0;
+    int64_t dispatch_at = 0;
+    int64_t pool_cells = 0;   // backed extent to reacquire on resume, not the output limit
+    bool cvec = true, img = false, tainted = false;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
+    std::unique_ptr<SlotVision> vision;
+    std::vector<core::ConversationImageKey> imgs;
+    kernels::SamplerParams sampling;
+    std::vector<float> bias;
+    int logprobs = -1;
+    std::vector<int32_t> allowed;
+    core::SlotHold hold;
+    std::vector<int32_t> ids;   // committed inputs; x is the next input and is not in ids yet
+    int32_t x = 0;
+    int64_t p = 0, produced = 0, max_new = 0;
+    int64_t reply0 = 0;   // first token covered by the penalty window
+    int pen_n = 0;
+    Clock::time_point t0;
+
+    std::array<int32_t, kernels::kVerifyMaxT> draft{};
+    std::array<float, kernels::kVerifyMaxT> dprob{};
+    bool draft_ready = false;
+    int n_drafts = 1;
+    int64_t drafts_off = 0, drafts_acc = 0;
+    int64_t rounds = 0;
+    Clock::time_point t_round;
+    uint64_t caps = 0;   // exclude graph capture from the cost of a round
+
+    // The next literal prompt rows after x start at rd_at. The last row goes to the verifier.
+    std::vector<int32_t> rd;
+    size_t rd_at = 0;
+    bool rd_on = false;
+    int64_t rd_n = 0, rd_w = 0;
+    Clock::time_point rd_t0;
+    double rd_ms = 0.0;
+    int64_t reused = 0, prompt_read = 0;
+    std::vector<int64_t> rd_cuts;   // latest first, consumed from the back
+    std::vector<core::ConversationCheckpoint> checks;
+    core::ConversationCache::Match cache_match, spill_match;
+    std::shared_ptr<const core::SavedConversation> cache_donor;
+    bool cache_continuation = false;
+    int64_t pin = 0;
+    bool checkpoint = false;
+
+    int64_t next_rd_cut() const { return rd_cuts.empty() ? INT64_MAX : rd_cuts.back(); }
+    void add_cut(int64_t at) {
+        const auto i = std::lower_bound(rd_cuts.begin(), rd_cuts.end(), at, std::greater<>());
+        if (i == rd_cuts.end() || *i != at) rd_cuts.insert(i, at);
+    }
+    int64_t body_rows() const {
+        return rd_on ? std::min<int64_t>((int64_t) (rd.size() - rd_at), next_rd_cut() - p) : 0;
+    }
+    // Never coalesce the row that samples the first output. Both readers need
+    // their own sampler and may also have different image rows at identical ids.
+    int64_t common_body(const BSlot& other) const {
+        if (!other.active || !other.rd_on || other.stop || other.tainted || !other.checkpoint ||
+            other.priority < priority || other.cvec != cvec) return 0;
+#ifdef STRATA_WITH_LOOP
+        if (other.loop_key != loop_key) return 0;
+#endif
+        const size_t n = std::min(rd.size(), other.rd.size());
+        if (n <= 1) return 0;
+        int64_t end = std::mismatch(rd.begin(), rd.begin() + (n - 1), other.rd.begin()).first - rd.begin();
+        size_t i = 0;
+        while (i < imgs.size() && i < other.imgs.size() && imgs[i] == other.imgs[i]) ++i;
+        if (i < imgs.size()) end = std::min(end, imgs[i].start);
+        if (i < other.imgs.size()) end = std::min(end, other.imgs[i].start);
+        if (pin > 0) end = std::min(end, pin);
+        return end > other.p ? end : 0;
+    }
+
+    void plan_cuts(int64_t turn_token, int64_t tail_role, int64_t root_min, int capacity) {
+        int64_t turn = -1, prior = -1, root = -1;
+        if (turn_token >= 0) {
+            for (int64_t i = rd_n - 1; i > 0; --i) {
+                if (rd[(size_t) i] != turn_token) continue;
+                if (turn < 0) turn = i;
+                else { prior = i; break; }
+            }
+            if (prior > 0 && tail_role >= 0 && rd[(size_t) prior + 1] == tail_role) turn = prior;
+            if (capacity > 1 && root_min > 0)
+                for (int64_t i = 1; i < turn; ++i)
+                    if (rd[(size_t) i] == turn_token) {
+                        if (i >= root_min) root = i;
+                        break;
+                    }
+        }
+        if (turn < 0) turn = rd_n - 1;
+        rd_cuts.push_back(turn);
+        if (turn_token >= 0)
+            for (int64_t i = turn - 1; i > std::max<int64_t>(0, root) &&
+                 rd_cuts.size() + (root > 0) < (size_t) capacity; --i)
+                if (rd[(size_t) i] == turn_token) rd_cuts.push_back(i);
+        if (root > 0) rd_cuts.push_back(root);
+        if (pin > 0) add_cut(pin);
+    }
+
+    // Fixed-slot and pipelined backends can leave an idle cache or co-read in a lane.
+    std::unique_ptr<core::SavedConversation> paused;
+    bool cached = false, pad_ready = false, pad_bias_free = false;
+    bool co_pending = false;
+    int64_t co_until_window = 0, used = 0;
+    Clock::time_point co_until_time{};
+    bool partial = false, partial_from0 = false;
+    core::ConversationCheckpoint::PromptPlan partial_plan;
+    int w_rd = 0, w_rd_x = 0, fly = 0;
+    int64_t rd_ck = -1;
+    bool rd_ck_due = false;
+    int64_t lk_at = -1;
+    int lk_n = 0, lk_m = 0;
+    std::array<int32_t, kernels::kVerifyNarrowT> lk_tok{};
+    int w_n = 0;
+    bool w_lk = false;
+};
+
+// Keep enough backing for every write in the next operation, including rejected
+// proposals. Round once so VMM growth checks stay off the per-token hot path.
+inline int64_t backed_extent(int64_t end, int64_t chunk, int64_t context) {
+    return std::min(context, ((end + chunk - 1) / chunk) * chunk);
+}
+
+// Competing decodes get a verifier turn between slices. The last measured unit
+// cost follows context growth; an idle GPU always takes the full prefill chunk.
+class ContinuousBatch {
+public:
+    bool bulk(const BSlot& request) const {
+        return request.rd_on && request.rd_at < request.rd.size() &&
+            (request.vision || (chunk_text && (int64_t) (request.rd.size() - request.rd_at) > short_read));
+    }
+    size_t reader(const std::vector<BSlot>& lanes) const {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const size_t b = (cursor + i) % lanes.size();
+            if (lanes[b].active && !lanes[b].stop && bulk(lanes[b])) return b;
+        }
+        return lanes.size();
+    }
+    // If the rest of the cohort can finish reading in this pass, collect
+    // their final rows before sampling the first one. Never delay a decoder.
+    bool finish_readers(const std::vector<BSlot>& lanes, int64_t chunk) const {
+        if (!chunk_text) return false;
+        bool pending = false;
+        for (const auto& r : lanes) {
+            if (!r.active) continue;
+            if (r.stop || !r.rd_on || (int64_t) (r.rd.size() - r.rd_at) > chunk) return false;
+            pending |= bulk(r);
+        }
+        return pending;
+    }
+    int64_t rows(const std::vector<BSlot>& lanes, size_t b, int64_t chunk) const {
+        const int64_t available = std::min(chunk, lanes[b].body_rows());
+        if (!chunk_text || finish_readers(lanes, chunk) || std::none_of(lanes.begin(), lanes.end(), [&](const auto& r) {
+                return r.active && !bulk(r);
+            })) return available;
+        int64_t slice = kernels::kVerifyNarrowT;
+        if (ms_per_row > 0.0)
+            while (slice * 2 <= chunk && slice * 2 * ms_per_row <= window_ms) slice *= 2;
+        return std::min(slice, available);
+    }
+    void consumed(size_t lane, int64_t rows, double ms) {
+        cursor = lane + 1;
+        ms_per_row = ms / rows;
+    }
+
+    bool chunk_text = false;
+    int64_t short_read = 0;
+    double window_ms = 0;
+private:
+    size_t cursor = 0;
+    double ms_per_row = 0;
+};
+
+} // namespace strata::program

@@ -4,6 +4,8 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 namespace strata::core {
@@ -124,12 +126,16 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 }
 
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
+    return protect(lo, hi, false);
+}
+
+bool VmmRange::protect(int64_t lo, int64_t hi, bool read_only) {
     if (hi <= lo) return true;
     const Api& a = api();
     CUmemAccessDesc d{};
     d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     d.location.id = a.dev;
-    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    d.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
            CUDA_SUCCESS;
 }
@@ -147,6 +153,51 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
     h_[(size_t) i] = 0;
     return h;
+}
+
+bool VmmRange::alias_prefix(const VmmRange& from, int64_t count) {
+    // Unlike borrowing a numeric handle, every retained handle owns exactly one release,
+    // including partial map failure (the caller rolls the mapped prefix back).
+    static const auto retain = [] {
+        decltype(&cuMemRetainAllocationHandle) f = nullptr;
+        resolve("cuMemRetainAllocationHandle", f);
+        return f;
+    }();
+    if (!retain || count > chunks() || count > from.chunks()) return false;
+    for (int64_t i = 0; i < count; ++i) {
+        CUmemGenericAllocationHandle h = 0;
+        if (mapped(i) || !from.mapped(i) ||
+            retain(&h, from.base() + (uint64_t) i * api().gran) != CUDA_SUCCESS) return false;
+        if (!map_one(i, h)) { vmm_chunk_free(h); return false; }
+    }
+    return protect(0, count, true);
+}
+
+bool VmmRange::make_private(int64_t i) {
+    // Stage the entire page before replacing its mapping. No graph-visible address moves.
+    VmmRange copy;
+    const auto bytes = api().gran;
+    if (!mapped(i) || !copy.reserve(bytes) || !copy.map_range(0, 1, [] { return VmmChunk{0}; })) return false;
+    if (cudaMemcpyAsync(copy.base(), base() + (uint64_t) i * bytes, bytes, cudaMemcpyDeviceToDevice, nullptr)
+            != cudaSuccess) return false;
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        std::fprintf(stderr, "strata: could not drain CUDA index COW before unmapping\n");
+        std::abort();
+    }
+    const auto fresh = copy.unmap(0);
+    if (!fresh) return false;
+    const auto old = unmap(i);
+    if (!old) { vmm_chunk_free(fresh); return false; }
+    if (map_one(i, fresh) && set_access(i, i + 1)) {
+        vmm_chunk_free(old);
+        return true;
+    }
+    if ((mapped(i) && !unmap(i)) || !map_one(i, old) || !protect(i, i + 1, true)) {
+        std::fprintf(stderr, "strata: CUDA could not restore the index mapping after COW failure\n");
+        std::abort();
+    }
+    vmm_chunk_free(fresh);
+    return false;
 }
 
 }  // namespace strata::core

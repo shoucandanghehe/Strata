@@ -339,9 +339,11 @@ public:
     bool commit_slot_prefixes_wait(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
-    /// How many graphs every verifier of the process has instantiated so far (a window, a commit, a batch layout: each on
-    /// its first use, and again after an eviction).  A round timed across a change of this number held a capture, tens
-    /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
+    /// Single-device dynamic slots only, before the first batch. Cache one window/commit pair per
+    /// shape within the same LRU limit. A change of physical slots rebinds both graphs before launch.
+    void enable_v2_batch_graphs();
+    /// Counts graph captures (including V2 updates) across verifiers. The pipelined slot groups'
+    /// draft policy excludes rounds that paid for a capture.
     static uint64_t graphs_made() { return graphs_made_counter().load(std::memory_order_relaxed); }
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
@@ -559,25 +561,23 @@ private:
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     bool batch_commit_pending_ = false;    ///< commit_slot_prefixes_async launched on cs_ awaiting wait
-    bool batch_commit_need_sync_ = false;  ///< true when commit_bm_ was actually launched (not self-committed)
+    bool batch_commit_need_sync_ = false;  ///< true when a commit graph was launched (not self-committed)
     std::chrono::steady_clock::time_point batch_commit_t0_{};
-    std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
-    std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    struct BatchGraphs {
+        BatchGraphs() = default;
+        BatchGraphs(const BatchGraphs&) = delete;
+        BatchGraphs& operator=(const BatchGraphs&) = delete;
+        ~BatchGraphs();
+        cudaGraphExec_t window = nullptr, commit = nullptr;
+        std::vector<int> bound_rows;   ///< V2 only; exact keys already identify their physical slots
+        uint64_t used = 0;
+    };
+    std::map<std::vector<int>, BatchGraphs> batch_graphs_;
+    std::vector<int> batch_key_;          ///< staged once for the window and its matching commit
+    bool v2_batch_graphs_ = false;
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
-    std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
-        std::vector<int> k = batch_key(rows, S, hbase);
-        k.push_back(ar_off_ ? 1 : 0);
-        return k;
-    }
-    static std::vector<int> batch_key(const int* rows, int S, int hbase) {
-        std::vector<int> k;
-        k.reserve((size_t) S + 1);
-        k.push_back(hbase);
-        for (int t = 0; t < S; ++t) k.push_back(rows[t]);
-        return k;
-    }
     // batch_launch / batch_poll (with external serving, batch_serve runs on another thread: running and the served
     // layer count are atomics, set by batch_launch before running)
     std::atomic<bool> b_running_{false};
@@ -607,7 +607,8 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
-    bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool bind_batch_graph(cudaGraphExec_t& exec, cudaGraph_t graph, const char* what, std::string& err);
+    bool capture_batch(const int* rows, int S, int hbase, cudaGraphExec_t& ex, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
     int dc_rows_ = 0;
@@ -662,7 +663,7 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     std::vector<uint32_t> batch_ple_rows_;  ///< deferred single-stage batch gather, owned until its graph reaches layer 1
     bool batch_ple_pending_ = false;
-    bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_commit_batch(const int* rows, int S, cudaGraphExec_t& cex, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
                      bool allow_ple_overlap = false);
     strata::kernels::SamplerParams sampling_ = [] {

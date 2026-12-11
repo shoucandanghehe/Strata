@@ -239,6 +239,31 @@ void shared_suffix_copies() {
     CHECK((backing[m.table(source)[1]] == std::vector<uint8_t>{3, 4}));
 }
 
+void physical_generations() {
+    KvChunkMap m;
+    m.init(2);
+    auto source = m.add_lane(2), branch = m.add_lane(2);
+    CHECK(m.reserve(source, 1) && m.reserve(branch, 1));
+    const int src = m.table(source)[0], dst = m.table(branch)[0];
+    auto prefix = m.retain(source, 1);
+    auto generation = [&](int chunk) { return m.generations()[chunk]; };
+    CHECK(generation(src) == 1 && generation(dst) == 1 && generation(m.trash()) == 0);
+    std::vector<KvChunkMap::Copy> copies;
+    // Replacing the old first chunk immediately recycles its ID as the new tail.
+    CHECK(m.can_share(branch, *prefix, 1, 2) && generation(dst) == 1);
+    CHECK(m.share(branch, *prefix, 1, 2, copies));
+    CHECK(m.table(branch)[1] == dst && generation(dst) == 2 && generation(src) == 1);
+    CHECK(!m.prepare_write(branch, 0, 1, copies) && generation(src) == 1 && generation(dst) == 2);
+    KvChunkMap::Reservation parked;
+    CHECK(m.park(branch, parked) && m.bind(parked, branch));
+    CHECK(generation(src) == 1 && generation(dst) == 2);
+    CHECK(m.shrink(branch, 1) && m.prepare_write(branch, 0, 1, copies));
+    CHECK(m.table(branch)[0] == dst && generation(dst) == 3 && generation(src) == 1);
+    CHECK(m.shrink(source, 0) && !m.reserve(parked, 1));
+    prefix.reset();
+    CHECK(m.reserve(parked, 1) && m.chunks(parked).front() == src && generation(src) == 2);
+}
+
 void shared_group_reclaimability() {
     KvChunkMap m;
     m.init(4);
@@ -462,6 +487,7 @@ int main() {
     shared_group_reclaimability();
     reserve_after_spilling_the_donor_tail();
     shared_suffix_copies();
+    physical_generations();
     shared_donor_write_need();
     host_pools_mapping();
     detached_prefix_relocation();

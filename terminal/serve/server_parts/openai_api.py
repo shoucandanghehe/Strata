@@ -44,8 +44,8 @@ class LogprobEntries:
     with these ids instead (every other logit -inf before sampling) and reports the unmasked
     distribution; here they filter what is reported, so the chosen token can be outside them.
 
-    On `--parallel`: only a `max_tokens` 1 request gets entries (an admission, decoded through the single-token path
-    that writes an LP line); the slot's `BT` lines carry none, so a longer reply is refused (400) before it starts.
+    Dynamic engines with slot_logprobs send each entry in its token's BT frame.
+    Older batched engines support only the admission token (max_tokens 1).
     """
 
     def __init__(self, svc, allowed=(), owner=None):

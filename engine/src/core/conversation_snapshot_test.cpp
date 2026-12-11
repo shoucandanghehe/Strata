@@ -3,6 +3,7 @@
 #include "strata/core/kv_pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -953,6 +954,138 @@ void elastic_qsa_snapshot() {
     qsa_set_kv_int8(false);
     qsa_set_kv_resident(0);
 }
+
+void shared_device_prefix() {
+    if (!vmm_available()) return;
+    auto g = kCompiledGeometry;
+    g.n_layers = g.qsa_interval;
+    const auto sh = qsa_shapes(g);
+    const int64_t page_cells = (int64_t) (vmm_granularity() / (g.idx_key_dim * sizeof(float))) * g.idx_block;
+    const int64_t prefix = std::max<int64_t>(4096, page_cells);
+    const int64_t cells = std::max(prefix, qsa_kv_resident_min()) + 8192;
+    qsa_set_kv_resident(4096);
+    qsa_set_kv_int8(true);
+    qsa_set_kv_shared_host(true);
+    Fixture seed(kKvInt8, 0, false, prefix / sh.page_size, g);
+    SessionState a, b;
+    auto init = [&](SessionState& s, const QsaState* rope) {
+        uint8_t* arena = nullptr;
+        seed.alloc(arena, session_bytes(g, cells, 10, 0, -1, rope != nullptr, true));
+        check(session_init(g, cells, 10, arena, s, 0, -1, rope, true) != 0, "initialize GPU pool lane");
+    };
+    init(a, nullptr);
+    auto& qa = a.qsa_states[a.qsa_primary()];
+    init(b, &qa);
+    auto& qb = b.qsa_states[b.qsa_primary()];
+    KvPool pool;
+    pool.set_share_prefix(true);
+    std::string err;
+    check(pool.init(g, a, prefix + 8192, err) && pool.init_gpu(g, a, err) &&
+          pool.attach(a, err) && pool.attach(b, err), "attach two elastic lanes to one GPU pool");
+    check(qa.k_q == qb.k_q && qa.map.ctl == qb.map.ctl && qa.page_table != qb.page_table &&
+          qa.idx_pooled != qb.idx_pooled, "share hot pages but not logical addresses");
+    check(session_map_qsa(a, prefix, err) && pool.reserve(a, prefix), "back the first prefix");
+    seed.fill(13);
+    auto read = []<class T>(const T* p) {
+        T value{};
+        cuda_check(cudaMemcpy(&value, p, sizeof(value), cudaMemcpyDeviceToHost));
+        return value;
+    };
+    const float marker = 7, spare = 9;
+    cuda_check(cudaMemcpy(seed.state.idx_pooled, &marker, sizeof(float), cudaMemcpyHostToDevice));
+    const size_t spare_at = (size_t) (prefix / g.idx_block) * g.idx_key_dim;
+    cuda_check(cudaMemcpy(seed.state.idx_pooled + spare_at, &spare, sizeof(float), cudaMemcpyHostToDevice));
+    ConversationKv flat, snapshot;
+    check(conversation_kv_save(flat, seed.state, g, prefix, true, err) &&
+          conversation_kv_restore(flat, qa, g, prefix, true, err) &&
+          conversation_kv_save(snapshot, qa, g, prefix, true, err) && snapshot.prefix,
+          "save a prefix with independent flat K/V and index bytes");
+    int32_t* ids = nullptr;
+    seed.alloc(ids, sizeof(int32_t));
+    cuda_check(cudaMemset(ids, 0, sizeof(int32_t)));
+    for (auto* q : {&qa, &qb}) {
+        qsa_step_fill(q->host_step, 0, sh);
+        cuda_check(cudaMemcpy(q->step, q->host_step, qsa_step_bytes(), cudaMemcpyHostToDevice));
+    }
+    qsa_kv_resolve(qa, g, ids, qa.step, 1, 1, nullptr);
+    const int slot = read(qa.page_table);
+    const auto code = [&](int page) { return read(qa.k_q + (size_t) page * sh.page_size * g.n_head_kv * g.head_dim); };
+    check(slot >= 0 && code(slot) == 13 && kv_stream_counters(qa.map).misses == 1, "first resident block");
+    KvPool::Reservation pending;
+    check(pool.reserve(pending, prefix + 1, *snapshot.prefix, prefix) &&
+          pool.map_request(b, pending, prefix + 1, err, nullptr) && pool.bind(pending, b),
+          "map shared index pages from the active owner");
+    check(qb.idx_shared_bytes >= vmm_granularity() && read(qb.idx_pooled) == marker &&
+          read(qb.idx_pooled + spare_at) == 0, "completed index visible before restore; spare remains private");
+    check(conversation_kv_restore(snapshot, qb, g, prefix, true, err) &&
+          read(qb.idx_pooled + spare_at) == spare, "restore the private spare");
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    qsa_kv_resolve(qb, g, ids, qb.step, 1, 1, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph));
+    cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    auto replay = [&] {
+        cuda_check(cudaGraphLaunch(exec, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        return read(qb.page_table);
+    };
+    check(replay() == slot && kv_stream_counters(qb.map).misses == 1, "other lane reuses the same hot page");
+    check(pool.prepare_write(b, 0, 1) && read(qb.idx_pooled) == marker, "COW keeps completed index rows");
+    scale_inplace(qb.idx_pooled, 1, 3, stream);
+    std::vector<float> values((size_t) g.n_head_kv * g.head_dim, 1.0f);
+    float* input = nullptr;
+    seed.alloc(input, values.size() * sizeof(float));
+    cuda_check(cudaMemcpy(input, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice));
+    kv_append_q8_step(qb.k_q, qb.v_q, qb.k_scale, qb.v_scale, qb.page_table, qb.step, input, input, sh, stream, &qb.host);
+    const auto branch_slot = replay();
+    check(branch_slot >= 0 && branch_slot != slot && code(branch_slot) == 127 && code(slot) == 13 &&
+          read(qb.idx_pooled) == 21 && read(qa.idx_pooled) == marker, "rewind cannot corrupt the donor KV or index");
+    const int recycled = qb.host.chunk_host[0];
+    pool.release(b);
+    check(session_unmap_qsa(b, err) && pool.reserve(b, 1) && qb.host.chunk_host[0] == recycled &&
+          session_map_qsa(b, 1, err), "recycle a physical ID at unchanged graph addresses");
+    const int8_t fresh = 44;
+    const auto offset = (uintptr_t) qb.host.k_q - (uintptr_t) qb.host_device_base;
+    qb.host_cpu_base[offset + (size_t) recycled * pool.chunk_cells() * g.n_head_kv * g.head_dim] = fresh;
+    const int fresh_slot = replay();
+    check(fresh_slot >= 0 && code(fresh_slot) == fresh && kv_stream_counters(qb.map).misses == 3,
+          "graph replay misses the recycled generation even with the same physical ID");
+    ConversationKv replacement;
+    check(conversation_kv_save(replacement, seed.state, g, 1, true, err) &&
+          conversation_kv_restore(replacement, qb, g, 1, true, err), "overwrite the same private allocation");
+    const int restored_slot = replay();
+    check(restored_slot >= 0 && code(restored_slot) == 13 && kv_stream_counters(qb.map).misses == 4,
+          "restoring host bytes must invalidate hot pages even without recycling");
+    pool.release(b);
+    check(session_unmap_qsa(b, err) && pool.reserve(pending, prefix, *snapshot.prefix, prefix) &&
+          pool.map_request(b, pending, prefix, err, nullptr) && pool.bind(pending, b), "rebind shared index");
+    pool.release(a);
+    check(session_unmap_qsa(a, err) && read(qb.idx_pooled) == marker && replay() == slot,
+          "the borrower retains the index mapping and hot page after donor teardown");
+    cuda_check(cudaMemset(qb.idx_dead, 0, g.idx_key_dim * sizeof(float)));
+    check(pool.reserve(pending, prefix, *snapshot.prefix, prefix) &&
+          pool.map_request(a, pending, prefix, err, nullptr) && pool.bind(pending, a) &&
+          read(qa.idx_pooled) == marker && conversation_checkpoint_copy(b, a, {1}, g, err) &&
+          qa.host.chunk_host[0] != qb.host.chunk_host[0] && read(qa.idx_pooled) == 0 &&
+          read(qb.idx_pooled) == marker, "a rewound checkpoint detaches its spare and its donor identity");
+    pool.release(a);
+    cuda_check(cudaGraphExecDestroy(exec));
+    cuda_check(cudaGraphDestroy(graph));
+    cuda_check(cudaStreamDestroy(stream));
+    pool.release(b);
+    for (auto* s : {&b, &a}) {
+        session_release(*s);
+        cuda_check(cudaFreeHost(s->qsa_states[0].host_step));
+        cuda_check(cudaFreeHost(s->qsa_states[0].host_pos));
+        delete[] s->qsa_states;
+    }
+    qsa_set_kv_shared_host(false);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_resident(0);
+}
 #endif
 }
 
@@ -1060,6 +1193,7 @@ int main() {
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     elastic_qsa_snapshot();
+    shared_device_prefix();
     if (!std::getenv("STRATA_PARK_ASYNC") && !std::getenv("STRATA_CKPT_ASYNC") &&
         !std::getenv("STRATA_SNAPSHOT_VERIFY") && !std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") &&
         !std::getenv("STRATA_CKPT_REREAD"))

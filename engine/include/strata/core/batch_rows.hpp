@@ -7,6 +7,7 @@
 // `handoff_rows` rows, the window's group starting at row `hbase`.
 
 #include <cstdint>
+#include <vector>
 
 namespace strata::core {
 
@@ -25,6 +26,26 @@ inline const char* batch_rows_error(const int* rows, int S, const int64_t* pos, 
             return "verify: proposed rows must have consecutive positions";
     }
     return nullptr;
+}
+
+/// After batch_rows_error: a slot occupies one contiguous run. V2 caches by ordered run lengths,
+/// not by slot IDs. Negative lengths keep shape keys disjoint from exact (including deferred) keys.
+/// An equal shape permits a graph update, not replay: the captured slots must still match.
+inline std::vector<int> batch_graph_key(const int* rows, int S, int hbase, bool ar_off, bool by_shape) {
+    std::vector<int> key;
+    key.reserve(S + 2);
+    key.push_back(hbase);
+    if (by_shape) {
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            key.push_back(-(t - first));
+        }
+    } else {
+        key.insert(key.end(), rows, rows + S);
+    }
+    key.push_back(ar_off ? 1 : 0);
+    return key;
 }
 
 }  // namespace strata::core

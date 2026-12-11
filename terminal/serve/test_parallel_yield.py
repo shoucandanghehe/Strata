@@ -73,7 +73,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         old = (e.gen, e.slot_q, e.slot_busy, e.slot_held, e.slot_claims, e.slot_releasing)
         new_claims, new_releasing = {0}, set()
 
-        def bstop_then_restart(line):
+        def bstop_then_restart(line, generation):
             e.gen = born + 1                                   # restart(): the number first, then the new objects
             e.slot_q = [queue.Queue(), queue.Queue()]
             e.slot_busy = [True, False]

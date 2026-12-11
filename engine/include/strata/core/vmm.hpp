@@ -42,6 +42,13 @@ public:
     template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    /// Retain each physical handle independently; either range may then be released first.
+    /// Both operations require quiescent users of these addresses.
+    bool alias_prefix(const VmmRange& from, int64_t count);
+    bool protect(int64_t lo, int64_t hi, bool read_only);
+    bool make_private(int64_t i);
+#endif
 
 private:
     bool map_one(int64_t i, VmmChunk h);

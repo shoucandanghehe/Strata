@@ -27,6 +27,15 @@
 
 namespace strata::kernels {
 
+// Per-layer directory for the single, ordered CUDA target path. Entries use physical host
+// blocks, never lane-local block numbers. A recycled physical ID alone is not a cache hit.
+struct KvGpuPages {
+    int32_t* directory = nullptr;
+    const int32_t* slot_block = nullptr;
+    uint64_t* slot_generation = nullptr;
+    const uint64_t* chunk_generation = nullptr;
+};
+
 /// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
 /// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
 ///
@@ -45,6 +54,7 @@ struct KvHostPools {
     const int32_t* chunk = nullptr;       ///< pool: logical chunk -> physical chunk, device memory (kernels read it)
     const int32_t* chunk_host = nullptr;  ///< the same table in host memory (the DMA movers read it)
     int chunk_shift = 0;                  ///< log2 of the blocks in a chunk
+    KvGpuPages gpu;
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 #if defined(__CUDACC__) || defined(__HIPCC__)
     /// Block `b` of this session in the arrays (device code).
@@ -52,7 +62,24 @@ struct KvHostPools {
         if (chunk == nullptr) return b;
         return ((long long) chunk[b >> chunk_shift] << chunk_shift) | (b & ((1ll << chunk_shift) - 1));
     }
+    // The logical table is only a selection scratchpad in pooled mode; another lane
+    // may have evicted its slots since the last attention. Writers consult the owner.
+    __device__ __forceinline__ int32_t resident(const int32_t* table, long long b) const {
+        if (!gpu.directory) return table[b];
+        const long long physical = block(b);
+        const int32_t slot = gpu.directory[physical];
+        return slot >= 0 && gpu.slot_block[slot] == physical &&
+               gpu.slot_generation[slot] == gpu.chunk_generation[physical >> chunk_shift] ? slot : -1;
+    }
 #endif
+    // DMA owns the host write, but the append must still update a resident slot.
+    KvHostPools routing_only() const {
+        KvHostPools r;
+        r.chunk = chunk;
+        r.chunk_shift = chunk_shift;
+        r.gpu = gpu;
+        return r;
+    }
     /// Block `b` of this session in the arrays (host code).
     long long block_host(long long b) const {
         if (chunk_host == nullptr) return b;
@@ -112,6 +139,8 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
+/// With host.gpu, m is the physical directory and slots.page_table is a lane-local
+/// scratchpad valid only through the immediately following attention on this stream.
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);

@@ -1065,9 +1065,14 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream,
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
     if (residency) {
         if (mapped_index_bytes != 0) {
-            const uint64_t window_bytes = (uint64_t) residency->window.chunks() * vmm_granularity();
-            cudaMemsetAsync(residency->window.base(), 0, (size_t) window_bytes, cs);
-            cudaMemsetAsync(st.idx_pooled, 0, (size_t) mapped_index_bytes, cs);
+            if (!st.host.gpu.directory) {
+                const uint64_t window_bytes = (uint64_t) residency->window.chunks() * vmm_granularity();
+                cudaMemsetAsync(residency->window.base(), 0, (size_t) window_bytes, cs);
+            }
+            // A newly bound shared prefix belongs to all readers. A subsequent rewrite
+            // first detaches it via the same prepare_write barrier as host K/V.
+            cudaMemsetAsync((uint8_t*) st.idx_pooled + st.idx_shared_bytes, 0,
+                            (size_t) mapped_index_bytes - st.idx_shared_bytes, cs);
         }
     } else if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
@@ -1088,7 +1093,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream,
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    if (st.kv_mode == 1 && !st.host.gpu.directory) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     if (!residency) cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);

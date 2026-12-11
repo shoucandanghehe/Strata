@@ -2,6 +2,7 @@
 // invalid restores must return before the first CUDA call or destination write.
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/kv_pool.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
 #include <cstdint>
@@ -284,6 +285,53 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
 }
 
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+void preempt_shared_kv() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    std::string error;
+    KvPool pool;
+    // No streamed layers at init: obtain the real chunk layout without pinning device memory.
+    check(pool.init(g, {}, 8192, error), "initialize host-only spill layout");
+    const int64_t chunk = pool.chunk_cells();
+    QsaState q;
+    q.max_cells = 2 * chunk;
+    q.kv_mode = 1; q.kv_int8 = true;
+    q.n_pages = q.max_cells / 4;
+    q.n_slots = 1;
+    std::vector<int32_t> pages(q.n_pages), ctl(strata::kernels::kKvCtlInts);
+    int32_t slot = 0;
+    q.map = {pages.data(), &slot, &slot, &slot, ctl.data(), &slot, &slot, q.n_pages, 1};
+    std::vector<int8_t> keys(q.max_cells * 64, 11), values(keys.size(), 33);
+    std::fill(keys.begin() + chunk * 64, keys.end(), 22);
+    std::vector<uint16_t> scales(q.max_cells, 44);
+    const int32_t lane[] = {0, 1}, detached[] = {1, 0};
+    q.host.k_q = keys.data(); q.host.v_q = values.data();
+    q.host.k_scale = q.host.v_scale = scales.data();
+    q.host.chunk_host = lane; q.host.chunk_shift = KvPool::kChunkShift;
+    q.prefix_pool = &pool;
+    SessionState shape;
+    shape.qsa_alloc = 1; shape.qsa_states = &q;
+    const auto alias_bytes = conversation_kv_bytes(q, g, chunk + 1, false);
+    for (bool parked : {false, true}) {
+        const ConversationKvSpill spill{shape, g, chunk + 1,
+            parked ? std::span<const int32_t>(detached) : std::span<const int32_t>()};
+        size_t bytes = 123;
+        std::vector<ConversationKv> saved;
+        check(spill.add_bytes(bytes, error) && spill.save(saved, error) && saved.size() == 1,
+              "preempt streamed KV with the host transfer backend");
+        const auto& kv = saved.front();
+        const size_t actual = 123 + sizeof(ConversationKv) + kv.bytes();
+        check(alias_bytes && alias_bytes < kv.bytes() && !kv.prefix && bytes == actual &&
+              !conversation_memory_admit(actual - 1, bytes, 0) && conversation_memory_admit(actual, bytes, 0),
+              "RAM gate counts complete private chunks and rounded tail, not aliases");
+        uint8_t head = 0, tail = 0;
+        check(kv.k.read(&head, 0, 1) && kv.k.read(&tail, chunk * 64, 1) &&
+              head == (parked ? 22 : 11) && tail == (parked ? 11 : 22) &&
+              q.prefix_pool == &pool && q.host.chunk_host == lane,
+              "running and detached preemptions read their own chunks without rebinding the lane");
+    }
+}
+
 void swap_transfer_failure() {
     ModelGeometry g;
     g.n_layers=4; g.n_expert=256; g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -473,6 +521,7 @@ void swap_transfer_failure() {
 
 int main() {
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    preempt_shared_kv();
     swap_transfer_failure();
 #endif
     for (int format : {0,1,2}) for (int experts : {256,512})

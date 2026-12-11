@@ -466,7 +466,8 @@ bool restore_payload(const ConversationKv& image, const QsaState& st, const std:
             })) return false;
     }
     parallel_host_memcpy(spans);
-    return image.pooled.visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+    const size_t skip = std::min(st.idx_shared_bytes, sizes[4]);
+    return image.pooled.visit(skip, sizes[4] - skip, [&](const uint8_t* p, size_t n, size_t at) {
         return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
     });
 }
@@ -505,6 +506,33 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
     size_t bytes = 0;
     std::string error;
     return conversation_kv_capture_bytes({}, st, g, upto, index, bytes, error) ? bytes : 0;
+}
+
+QsaState ConversationKvSpill::source(int64_t layer) const {
+    auto q = shape.qsa_states[shape.qsa_ord0 + layer];
+    q.prefix_pool = nullptr;
+    if (!chunks.empty()) q.host.chunk_host = chunks.data();
+    return q;
+}
+
+bool ConversationKvSpill::add_bytes(size_t& bytes, std::string& error) const {
+    for (int64_t j = 0; j < shape.qsa_alloc; ++j) {
+        size_t layer = 0;
+        if (!conversation_kv_capture_bytes({}, source(j), g, upto, false, layer, error)) return false;
+        if (!conversation_detail::add(bytes, sizeof(ConversationKv)) || !conversation_detail::add(bytes, layer)) {
+            error = "conversation snapshot: spill byte count overflow";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ConversationKvSpill::save(std::vector<ConversationKv>& out, std::string& error) const {
+    std::vector<ConversationKv> saved((size_t) shape.qsa_alloc);
+    for (int64_t j = 0; j < shape.qsa_alloc; ++j)
+        if (!conversation_kv_save(saved[(size_t) j], source(j), g, upto, false, error)) return false;
+    out = std::move(saved);
+    return true;
 }
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -805,7 +833,24 @@ bool prepare_kv_restore(const ConversationKv& image, const QsaState& st, int64_t
 
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
-bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                       size_t shared_cells = 0) {
+    if (st.host.gpu.directory) {
+        // The immutable prefix was rebound, not copied. Only the rewritten tail may
+        // have stale hits with the same allocation generation. Leave other lanes hot.
+        const auto page = strata::kernels::qsa_real_shapes().page_size;
+        const int64_t end = (upto + page - 1) / page;
+        for (int64_t b = (int64_t) shared_cells / page; b < end;) {
+            const int64_t run = st.host.contiguous(b, end - b);
+            const auto status = cudaMemsetAsync(st.host.gpu.directory + st.host.block_host(b), 0xff,
+                                                (size_t) run * sizeof(int32_t), nullptr);
+            if (status != cudaSuccess) { error = cudaGetErrorString(status); return false; }
+            b += run;
+        }
+        const auto status = cudaStreamSynchronize(nullptr);
+        if (status != cudaSuccess) { error = cudaGetErrorString(status); return false; }
+        return true;
+    }
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -834,6 +879,7 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
+    if (from.host.gpu.directory || to.host.gpu.directory) return true;
     static const bool on = [] { const char* e = std::getenv("STRATA_KV_COPY_RESIDENT"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
     const auto& mf = from.map;
     const auto& mt = to.map;
@@ -930,7 +976,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    const VramKvSlot* slot = st.host.gpu.directory ? nullptr : vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     size_t shared_cells = 0;
@@ -950,12 +996,12 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         return refresh_residency(st, g, upto, error);
     }
     if (!restore_payload(image, st, sizes, shared_cells, error)) return false;
-    return refresh_residency(st, g, upto, error);
+    return refresh_residency(st, g, upto, error, shared_cells);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
+    const VramKvSlot* slot = st.host.gpu.directory ? nullptr : vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
@@ -984,7 +1030,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return refresh_residency(st, g, upto, error);
     }
     if (!restore_payload(image, st, sizes, shared_cells, error)) return false;
-    return refresh_residency(st, g, upto, error);
+    return refresh_residency(st, g, upto, error, shared_cells);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,

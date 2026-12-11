@@ -11,7 +11,9 @@
 //   7. STRATA_PIPE_ADAPT_EVERY=auto: starts at kPipeAdaptStart; a round that moved nearly all it may halves the
 //      interval, one that moved little doubles it, both within kPipeAdaptMin..kPipeAdaptMax.
 #include "strata/program/batch_groups.hpp"
+#include "strata/program/continuous_batch.hpp"
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 
 #include <cstdio>
 
@@ -33,6 +35,64 @@ bg::Input in(int batch, int stages) {
 
 int main() {
     std::printf("batch_groups_test\n");
+    {
+        using namespace strata::program;
+        ContinuousBatch plan;
+        plan.chunk_text = true;
+        plan.short_read = 64;
+        std::vector<BSlot> lanes(2);
+        for (auto& s : lanes) {
+            s.active = s.rd_on = s.checkpoint = true;
+            s.rd.assign(8193, 7);
+            s.rd_n = (int64_t) s.rd.size();
+            s.rd_at = 1;
+        }
+        auto& a = lanes[0];
+        auto& b = lanes[1];
+        check(a.common_body(b) == 8192, "same prompt leaves each reader a private final row");
+        b.rd[7000] = 3;
+        check(a.common_body(b) == 7000, "publish only through the first divergent token");
+        a.imgs = {{5050, 1}};
+        b.imgs = {{5050, 2}};
+        check(a.common_body(b) == 5050, "matching placeholder tokens stop at the first changed image");
+        a.cvec = false;
+        check(a.common_body(b) == 0, "steering modes cannot share a producer");
+        a.cvec = true;
+        b.stop = true;
+        check(a.common_body(b) == 0, "cancelled readers cannot acquire followers");
+        b.stop = false;
+        a.pin = 128;
+        a.plan_cuts(42, -1, 0, 3);
+        a.add_cut(128);
+        check(a.next_rd_cut() == 128 && a.rd_cuts.size() == 2 && plan.rows(lanes, 0, 512) == 128,
+              "a pin that is also a requested fork is reached exactly once");
+        plan.consumed(0, 128, 32);
+        check(plan.reader(lanes) == 1 && plan.rows(lanes, 1, 512) == 512, "rotate bulk reads at full width");
+        a.rd_on = false;
+        plan.window_ms = 10;
+        const auto competing = plan.rows(lanes, 1, 512);
+        check(competing > 0 && competing * 0.25 <= 10, "decode gets a turn within the measured slice budget");
+        a.active = false;
+        check(plan.rows(lanes, 1, 512) == 512, "last reader recovers full chunk size");
+        a.active = a.rd_on = true;
+        a.rd_at = a.rd.size();
+        a.rd_cuts.clear();
+        b.rd_at = b.rd.size() - 127;
+        check(plan.finish_readers(lanes, 512) && plan.rows(lanes, 1, 512) == 127,
+              "two short prompts finish together before the first verifier turn");
+        a.rd_on = false;
+        check(!plan.finish_readers(lanes, 512) && plan.rows(lanes, 1, 512) < 127,
+              "a running decoder keeps its turn while the other slot finishes its read");
+        a.active = false;
+        b.rd_at = b.rd.size() - 1;
+        check(!plan.bulk(b), "a short text tail can join verifier rows");
+        b.vision = std::make_unique<SlotVision>();
+        check(plan.bulk(b) && plan.rows(lanes, 1, 512) == 1, "the last embedding row stays in prefill");
+        check(backed_extent(77 + 64, 4096, 1048576) == 4096 &&
+              backed_extent(4090 + 64, 4096, 1048576) == 8192 &&
+              backed_extent(9999 + 64, 4096, 10000) == 10000,
+              "back actual writes, grow before a crossing window, cap the final chunk at context");
+    }
     check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
           !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
           "pipeline request respects explicit self-commit");
@@ -48,12 +108,48 @@ int main() {
     check(bg::wide_batch_rows(false, 8, 4, 16) == 8, "wide native MTP retains its prior reservation");
     check(bg::wide_batch_rows(true, 8, 4, 8) == 8, "narrow build stays at eight rows");
     for (int slot = 0; slot < 4; ++slot)
-        check(bg::df2_extra_rows(12, 4, slot, 7, 7, 100, 100, 99) == 3, "T16 DF2: each of four slots gets three proposals");
-    check(bg::df2_extra_rows(12, 4, 0, 7, 1, 100, 100, 99) == 1, "DF2 cannot consume proposals its configured drafter did not make");
-    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 2, 100, 99) == 2, "DF2 respects remaining output");
-    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 1, 99) == 1, "DF2 respects remaining context");
-    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 100, 0) == 0, "DF2 respects explicit cap");
-    check(bg::df2_extra_rows(12, 0, 0, 7, 7, 100, 100, 99) == 0, "DF2 handles no active slots");
+        check(bg::row_share(12, 4, slot) == 3, "T16 DF2: four slots share twelve spare rows equally");
+    check(bg::row_share(0, 0, 0) == 0, "DF2 handles no active slots");
+    check(bg::row_share(3, 2, 0) == 2 && bg::row_share(3, 2, 1) == 1, "odd spare row stays with the first slot");
+    check(bg::df2_draft_limit(7, 1, 100, 100, 99) == 1, "DF2 cannot consume proposals its configured drafter did not make");
+    check(bg::df2_draft_limit(7, 15, 100, 100, 99) == 7, "wide suffix window cannot extend DF2 past its block");
+    check(bg::df2_draft_limit(7, 7, 2, 100, 99) == 2, "DF2 respects remaining output");
+    check(bg::df2_draft_limit(7, 7, 100, 1, 99) == 1, "DF2 respects remaining context");
+    check(bg::df2_draft_limit(7, 7, 100, 100, 0) == 0, "DF2 respects explicit cap");
+    {
+        const int32_t draft[] = {1, 2, 3, 4, 5, 6, 7};
+        const float strong[] = {.9f, .9f, .9f, .9f, .9f, .9f, .9f};
+        const float weak[] = {.75f, .75f, .75f, .75f, .75f, .75f, .75f};
+        bg::Df2Chain pair[] = {{draft, weak, 7}, {draft, strong, 7}};
+        bg::allocate_df2_rows(pair, 8, 0.35, {});
+        // The six best prefixes are .90, .81, .75, .729, .6561 and .59049.
+        check(pair[0].extra == 1 && pair[1].extra == 5,
+              "DF2 shifts two rows by cumulative gain, not equal shares or per-token probability");
+        bg::allocate_df2_rows(pair, 5, 0.35, {});
+        check(pair[0].extra == 1 && pair[1].extra == 2, "a smaller retry recomputes the split from the same drafts");
+
+        const int64_t eos[] = {9, 3};
+        const float half[] = {.5f, .5f, .5f};
+        bg::Df2Chain cuts[] = {{draft, strong, 7}, {draft + 3, half, 3}};
+        bg::allocate_df2_rows(cuts, 8, 0.25, eos);
+        check(cuts[0].extra == 2 && cuts[1].extra == 2,
+              "DF2 stops before EOS and below (not at) the confidence floor, leaving spare rows unused");
+
+        const auto hold = strata::core::slot_hold_from(12, 42, true);
+        const int limit = bg::df2_draft_limit(7, 7, strata::core::slot_cap(100, hold) - 10 - 1, 100, 99);
+        bg::Df2Chain capped[] = {{draft, strong, limit}, {nullptr, nullptr, 0}, {draft, weak, 7}};
+        bg::allocate_df2_rows(capped, 8, 0.0, {});
+        check(capped[0].extra == 1 && capped[1].extra == 0 && capped[2].extra == 4,
+              "DF2 retains base rows for a held and an unavailable chain, reallocating the balance");
+
+        bg::Df2Chain full[] = {{draft, weak, 7}, {draft, strong, 7}, {draft, weak, 7}};
+        bg::allocate_df2_rows(full, 3, 0.0, {});
+        check(full[0].extra == 0 && full[1].extra == 0 && full[2].extra == 0,
+              "DF2 leaves a full window for base rows");
+        bg::allocate_df2_rows(full, 4, 0.0, {});
+        check(full[0].extra == 0 && full[1].extra == 1 && full[2].extra == 0,
+              "DF2 awards the sole spare row to the strongest chain, even outside its former share");
+    }
     check(bg::auto_groups(0, 4) == 1, "auto: no layer split, one group");
     check(bg::auto_groups(1, 2) == 2 && bg::auto_groups(1, 4) == 2 && bg::auto_groups(1, 3) == 1,
           "auto: two GPUs, 2 groups when the slots divide by 2");

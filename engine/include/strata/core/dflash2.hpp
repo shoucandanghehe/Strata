@@ -170,6 +170,29 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+#if !defined(STRATA_USE_HIP)
+    /// Two fixed CUDA slots and a stable verifier tap buffer. The pair borrows both drafters
+    /// (bind and set widths first); their ordinary graphs remain usable between paired rounds.
+    class Pair {
+    public:
+        struct Input { int first; int count; int64_t pos; int32_t anchor; };
+        Pair(Dflash2Drafter& a, Dflash2Drafter& b, const float* taps) : a_(a), b_(b), taps_(taps) {}
+        ~Pair();
+        Pair(const Pair&) = delete;
+        Pair& operator=(const Pair&) = delete;
+        bool supported() const;
+        /// The two committed ranges total at most kRows. Neither slot nor the taps may be reused until finish.
+        bool launch(Input a, Input b, std::string& err);
+        bool finish(int32_t* drafts_a, float* probs_a, int32_t* drafts_b, float* probs_b, std::string& err);
+    private:
+        Dflash2Drafter& a_;
+        Dflash2Drafter& b_;
+        const float* taps_;
+        cudaGraphExec_t graphs_[kRows + 1] = {};  // indexed by total rows, not by the two counts or offsets
+        bool pending_ = false;
+    };
+#endif
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -205,10 +228,15 @@ private:
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
-    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
-    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs,
+              const uint8_t* xq, const float* xd, bool prefer_tc = false, Dflash2Drafter* peer = nullptr,
+              std::initializer_list<float*> peer_out = {});
+    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* peer = nullptr);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* peer = nullptr);
+    bool record_selector(cudaStream_t cs, std::string& err);
+    bool capture(cudaGraphExec_t& slot, int n, const float* taps, std::string& err, Dflash2Drafter* peer = nullptr);
+    void stage_round(int n, int64_t pos, int32_t anchor);
+    void read_round(int32_t* drafts, float* probs, const Dflash2Drafter& staging, int offset);
     bool alloc(std::string& err);
     size_t ring_plane_bytes() const { return (size_t) kRing * NKV_ * HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float)); }
     bool transfer_runtime_ring(RuntimeImage::State& state, cudaMemcpyKind kind, std::string& err);
@@ -308,12 +336,13 @@ private:
     int32_t* rb_pos_ = nullptr;
     uint64_t rb_bytes_ = 0;
     void log_stage(int64_t pos0, int n);       ///< an update of rows [pos0, pos0 + n) is queued: remember where its h_log* rows go, mark the slots
-    void log_flush();                          ///< after the stream sync: move the staged rows into the lineage's log
+    void log_flush() { log_flush(*this, 0); }
+    void log_flush(const Dflash2Drafter& staging, int offset);  ///< paired graphs stage both logs in the first drafter
     void log_rows(int64_t pos0, int n, const int8_t* q, const float* d);
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, Dflash2Drafter* peer = nullptr);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid

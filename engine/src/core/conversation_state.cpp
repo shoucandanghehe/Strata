@@ -1,4 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
+#if !defined(STRATA_USE_SYCL)
+#include "strata/core/kv_pool.hpp"
+#endif
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -69,6 +72,18 @@ bool uses_shared_kv(const SessionState& ss) {
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (owned(ss, j).prefix_pool) return true;
     return false;
+}
+
+bool prepare_spare(const SessionState& ss, size_t tokens) {
+    if (!tokens || !ss.qsa_residency) return true;
+#if !defined(STRATA_USE_SYCL)
+    const auto& q = owned(ss, 0);
+    // A rewind into a complete shared chunk changes an index row before the next
+    // KV append. Detach its physical identity now: it can no longer be a donor.
+    if (q.host.gpu.directory && (int64_t) tokens < q.prefix_pool->reserved_cells(ss))
+        return q.prefix_pool->prepare_write(ss, (int64_t) tokens, (int64_t) tokens + 1);
+#endif
+    return session_prepare_index_write(ss, (int64_t) tokens);
 }
 
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
@@ -459,6 +474,8 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
     if (!prepare_deferred(nullptr, &ss, error)) return false;
+    if (!prepare_spare(ss, c.ids.size()))
+        return fail(error, "cannot detach the checkpoint's index spare");
     bool from_slot = false;
     if (c.dev_tag != 0) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
@@ -508,6 +525,8 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     if (!prepare_deferred(&from, &to, error)) return false;
+    if (!prepare_spare(to, ids.size()))
+        return fail(error, "cannot detach the destination index spare");
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;

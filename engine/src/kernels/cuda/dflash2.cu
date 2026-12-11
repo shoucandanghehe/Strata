@@ -1144,6 +1144,61 @@ __device__ __forceinline__ uint32_t df2_u4x4_to_s8x4(uint32_t q) {
 }
 #endif
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// The block projections use DP4A, not the context's TC reduction order. Each warp
+// reuses its two weight rows across both slots without concatenating their activations.
+template <bool Q4>
+__global__ void gemm_pair_kernel(Df2Segs segs, Df2Segs second, const int4* aq, const float* ad,
+                                 const int4* bq, const float* bd, int n_in) {
+#if STRATA_DF2_TC_SM80
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    const int group = row & ~7;
+    const Df2Seg sg = df2_pick(segs, group);
+    const int nb = n_in / 32;
+    const int8_t* wq = sg.q + (size_t) (group - sg.row0) * (Q4 ? n_in / 2 : n_in);
+    const __half* wd = sg.d + (size_t) (group - sg.row0) * nb;
+    float acc[2][R][8] = {};
+    for (int st = 0; st < n_in / 512; ++st) {
+        int4 w[R];
+        float dw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int idx = (st * 8 + (row - group) + r) * 32 + lane;
+            if constexpr (Q4) {
+                const uint2 v = reinterpret_cast<const uint2*>(wq)[idx];
+                w[r] = make_int4(df2_u4x4_to_s8x4(v.x), df2_u4x4_to_s8x4(v.x >> 4),
+                                 df2_u4x4_to_s8x4(v.y), df2_u4x4_to_s8x4(v.y >> 4));
+            } else {
+                w[r] = reinterpret_cast<const int4*>(wq)[idx];
+            }
+            dw[r] = __half2float(wd[idx >> 1]);
+        }
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int idx = c * (n_in / 16) + st * 32 + lane;
+                const int4 x = (s ? bq : aq)[idx];
+                const float dx = (s ? bd : ad)[idx >> 1];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int sum = STRATA_DP4A(w[r].x, x.x, 0);
+                    sum = STRATA_DP4A(w[r].y, x.y, sum);
+                    sum = STRATA_DP4A(w[r].z, x.z, sum);
+                    sum = STRATA_DP4A(w[r].w, x.w, sum);
+                    acc[s][r][c] = fmaf(dw[r] * dx, (float) sum, acc[s][r][c]);
+                }
+            }
+        }
+    }
+    df2_reduce_store_cols<R>(acc[0], lane, 8, sg, row - sg.row0);
+    df2_reduce_store_cols<R>(acc[1], lane, 8, df2_pick(second, group), row - sg.row0);
+#endif
+}
+#endif
+
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t* xq_,
                                                       const float* xd_, int n_in, int ncols) {
@@ -1410,6 +1465,15 @@ __global__ void quant_rows_kernel(const float* x_, int K, int8_t* xq_, float* xd
     quant_block(v, blk, col, K, xq_, xd_);
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+__global__ void quant_pair_kernel(const float* taps, const int32_t* layout, int K, int8_t* xq, float* xd) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y;
+    if (blk * 32 >= K) return;
+    const int src = col < layout[0] ? layout[1] + col : layout[2] + col - layout[0];
+    quant_block(taps[(size_t) src * K + blk * 32 + (threadIdx.x & 31)], blk, col, K, xq, xd);
+}
+#endif
+
 #if !defined(__HIPCC__)
 __global__ void quant_rows_bf16_kernel(const uint16_t* __restrict__ x, int K, int rows, int8_t* __restrict__ xq,
                                         float* __restrict__ xd) {
@@ -1628,7 +1692,7 @@ __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float
 }
 
 // BF16 KV ring write: bit-exact round-to-nearest-even bf16 matching attn_part_tc_kernel's conversion, halving KV ring traffic.
-__global__ void kv_ring_bf16_kernel(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
+__device__ __forceinline__ void kv_ring_bf16_row(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
                                     const float* table_, uint16_t* kring_, uint16_t* vring_, int slots, int heads, float eps,
                                     int64_t* tag_, const int32_t* epoch_ptr_) {
 #if STRATA_DF2_TC_SM80
@@ -1673,6 +1737,22 @@ __global__ void kv_ring_bf16_kernel(const float* kin_, const float* vin_, const 
     (void) slots; (void) heads; (void) eps; (void) tag_; (void) epoch_ptr_;
 #endif
 }
+
+__global__ void kv_ring_bf16_kernel(const float* kin, const float* vin, const float* gk, const int32_t* pos,
+                                    const float* table, uint16_t* kring, uint16_t* vring, int slots, int heads, float eps,
+                                    int64_t* tag, const int32_t* epoch) {
+    kv_ring_bf16_row(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+__global__ void kv_ring_pair_kernel(const float* kin, const float* vin, const float* gk, const int32_t* pos,
+                                    const float* table, Df2Ring a, Df2Ring b, const int32_t* split,
+                                    int slots, int heads, float eps) {
+    const Df2Ring dst = (int) blockIdx.x < *split ? a : b;
+    kv_ring_bf16_row(kin, vin, gk, pos, table, static_cast<uint16_t*>(dst.k), static_cast<uint16_t*>(dst.v),
+                     slots, heads, eps, dst.tags, dst.epoch);
+}
+#endif
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
 __global__ void swiglu_quant_kernel(const float* gate_, const float* up_, int I, int8_t* xq_, float* xd_) {
@@ -2287,10 +2367,10 @@ static int df2_q8_auto(int rows) {
          : rows >= 15000 ? 10
                          : (rows % 32 == 0 ? 1 : 2);
 }
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
+static Df2Segs gemm_segments(const Df2Mat* mats, int n, int n_in, int ncols, int& rows) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
-    Df2Segs segs;
-    int rows = 0;
+    Df2Segs segs{};
+    rows = 0;
     for (int i = 0; i < n; ++i) {
         if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
         if (mats[i].q4 != mats[0].q4) throw std::invalid_argument("df2_gemm: one launch, one weight format");
@@ -2299,6 +2379,42 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         rows += mats[i].n_out;
     }
     segs.n = n;
+    return segs;
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+void df2_gemm_pair(const Df2Mat* mats, float* const* second_out, int n, const void* aq, const float* ad,
+                   const void* bq, const float* bd, int n_in, void* stream) {
+    int rows;
+    const Df2Segs segs = gemm_segments(mats, n, n_in, 8, rows);
+    Df2Segs second = segs;
+    for (int i = 0; i < n; ++i) second.s[i].y = second_out[i];
+    const auto* a = static_cast<const int4*>(aq);
+    const auto* b = static_cast<const int4*>(bq);
+    if (mats[0].q4)
+        gemm_pair_kernel<true><<<rows / 8, 128, 0, (cudaStream_t) stream>>>(segs, second, a, ad, b, bd, n_in);
+    else
+        gemm_pair_kernel<false><<<rows / 8, 128, 0, (cudaStream_t) stream>>>(segs, second, a, ad, b, bd, n_in);
+    check("gemm_pair");
+}
+
+void df2_quant_pair(const float* taps, const int32_t* layout, int K, int rows, void* xq, float* xd, void* stream) {
+    quant_pair_kernel<<<dim3((K / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(
+        taps, layout, K, static_cast<int8_t*>(xq), xd);
+    check("quant_pair");
+}
+
+void df2_kv_ring_pair(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                      Df2Ring a, Df2Ring b, const int32_t* split, int slots, int rows, int heads, float eps, void* stream) {
+    kv_ring_pair_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(
+        kin, vin, gk, pos, table, a, b, split, slots, heads, eps);
+    check("kv_ring_pair");
+}
+#endif
+
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
+    int rows;
+    const Df2Segs segs = gemm_segments(mats, n, n_in, ncols, rows);
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
     if (ncols > 8) {

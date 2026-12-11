@@ -59,6 +59,13 @@ public:
     /// Set before initialization; sharing is only supported with INT8 streamed KV.
     void set_share_prefix(bool enabled) { share_prefix_ = enabled; }
     bool sharing() const { return share_prefix_; }
+    /// One fixed-size INT8 GPU window per layer, shared by the ordered CUDA target path.
+    bool init_gpu(const ModelGeometry& g, const SessionState& ref, std::string& error);
+    bool gpu_active() const { return gpu_ != nullptr; }
+    uint64_t gpu_bytes() const;
+    /// Map an idle lane immediately before bind. Only common physical host chunks can
+    /// supply a completed index prefix; the writable suffix and spare are always private.
+    bool map_request(SessionState& ss, const Reservation& r, int64_t cells, std::string& error, bool* busy);
 
     /// Gives the session's streamed QSA states the pool's arrays and the session's own chunk table, everything
     /// pointed at the trash chunk. Before any graph that reads the states is captured (they bake the pointers in).
@@ -88,6 +95,9 @@ public:
     /// Capacity immediately freed by releasing only this owner (or these owners together).
     int64_t reclaimable_cells(const SessionState& ss) const;
     int64_t reclaimable_cells(const Reservation& r) const;
+    int64_t reclaimable_cells(const std::vector<const KvChunkMap::Prefix*>& prefixes) const {
+        return map_.reclaimable({}, prefixes) * chunk_cells();
+    }
     int64_t reclaimable_cells(const std::vector<const SessionState*>& sessions,
                               const std::vector<const Reservation*>& reservations) const;
     int64_t free_cells() const { return map_.free_chunks() * chunk_cells(); }
@@ -111,6 +121,9 @@ private:
     void copy_chunks(const std::vector<KvChunkMap::Copy>& copies) const;
     bool upload(const Table& t);
     void publish(const Table& t);
+
+    struct GpuStorage;
+    std::shared_ptr<GpuStorage> gpu_;
 
     KvChunkMap map_;
     bool share_prefix_ = false;

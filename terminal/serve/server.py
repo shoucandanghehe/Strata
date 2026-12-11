@@ -58,6 +58,7 @@ import time
 import unicodedata
 import urllib.request
 import uuid
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -832,6 +833,65 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+@dataclass
+class _DynamicRequest:
+    """BGEN's client survives changes of execution lane. Only the stdout pump advances its live counters."""
+    client: int
+    request_id: str | None
+    prompt_tokens: int
+    started: float
+    lines: queue.Queue[str | dict[str, int] | None] = field(default_factory=queue.Queue)
+    state: str = "reading"
+    lane: int | None = None
+    position: int | None = None
+    reused: int | None = None
+    prompt_read: int | None = None
+    read_ms: int | None = None
+    generated: int = 0
+    first_token: float | None = None
+
+    def receive(self, line: str, fields: list[str]) -> None:
+        event = fields[0]
+        if event == "BT":
+            self.generated += 1
+            if self.first_token is None:
+                self.first_token = time.time()
+            self.state = "decoding"
+            self.lines.put(line)
+        elif event == "BDONE":
+            self.lane = None
+            self.state = "done"
+            self.lines.put(line)
+        else:
+            # BPARK/BPAUSE and their inverses: client position produced last_token [lane=N ...].
+            # BPROGRESS: client position reused=N prompt_read=N read_ms=N.
+            self.position = int(fields[2])
+            if event in ("BPARK", "BPAUSE"):
+                self.lane = None
+                self.state = "parked" if event == "BPARK" else "paused"
+            elif event in ("BREBIND", "BRESUME"):
+                self.state = "decoding" if int(fields[3]) else "reading"
+            for item in fields[3:]:
+                key, _, value = item.partition("=")
+                if key == "lane":
+                    self.lane = int(value)
+                elif key == "reused":
+                    self.reused = int(value)
+                elif key == "prompt_read":
+                    self.prompt_read = int(value)
+                elif key == "read_ms":
+                    self.read_ms = int(value)
+            if event == "BPROGRESS" and self.reused is not None and self.read_ms is not None:
+                self.lines.put({"processed": self.position, "total": self.prompt_tokens,
+                                "cache": self.reused, "time_ms": self.read_ms})
+
+    def view(self, now: float) -> dict:
+        return {"client": self.client, "request_id": self.request_id, "state": self.state, "lane": self.lane,
+                "position": self.position, "prompt_tokens": self.prompt_tokens, "prompt_read": self.prompt_read,
+                "reused": self.reused, "read_ms": self.read_ms, "generated": self.generated, "elapsed_s": round(now - self.started, 1),
+                "tok_s": round(self.generated / max(1e-6, now - self.first_token), 1) if self.first_token else None}
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -845,6 +905,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    _clients: dict[int, _DynamicRequest] | None = None    # dynamic engines only, private to one process
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
@@ -1094,7 +1155,6 @@ class StrataEngine:
                 self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
-        self.ended = False                              # READY: alive from here (restart() set it True, #344)
         self.closing = False                            # #6055: close() is ending this engine (set before its STOP)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
@@ -1124,6 +1184,8 @@ class StrataEngine:
         groups_run = int(self.info.get("batch_groups") or groups)
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
+        self._clients = {} if self.info.get("dynamic_kv_slots") else None
+        self._next_client = 0
         self.pool = None                                # the engine's last POOL line (--kv-pool-tokens)
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
@@ -1157,6 +1219,7 @@ class StrataEngine:
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self.ended = False                              # READY and all this generation's queues are published
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
@@ -1171,6 +1234,7 @@ class StrataEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
+        clients = self._clients
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         for line in proc.stdout:
@@ -1219,8 +1283,22 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
                 continue
-            if line.startswith(("BPARK ", "BREBIND ", "BPAUSE ", "BRESUME ")):
-                continue                        # the execution lane changed; the token stream still belongs to the same slot
+            transition = line.startswith(("BPARK ", "BREBIND ", "BPAUSE ", "BRESUME ", "BPROGRESS "))
+            if clients is not None and (transition or line.startswith(("BT ", "BDONE "))):
+                fields = line.split()
+                try:
+                    with self.slot_cv:
+                        request = clients.get(int(fields[1]))
+                        if request is not None and request.state != "done":
+                            request.receive(line, fields)
+                            continue
+                except (IndexError, ValueError):
+                    pass
+                self.stale_frames = getattr(self, "stale_frames", 0) + 1
+                btrace("unclaimed dynamic frame dropped", line.strip()[:60])
+                continue
+            if transition:
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -1245,6 +1323,12 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if clients is not None:
+            with self.slot_cv:
+                for request in clients.values():
+                    request.lines.put(None)
+                clients.clear()
+                self.slot_cv.notify_all()
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -1404,6 +1488,8 @@ class StrataEngine:
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
         info = dict(self.info)
+        for key in ("dynamic_kv_slots", "dynamic_prefix_cache", "dynamic_slot_vision", "strata_v2"):
+            info.pop(key, None)  # capabilities of the old process, not defaults for its successor
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -1716,33 +1802,38 @@ class StrataEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
-    def _send(self, text: str):
+    def _send(self, text: str, born: int | None = None):
+        # Capture the pipe before the generation check. A restart can replace it even during a write.
+        proc = self.proc
+        if born is not None and (self.ended or self.gen != born):
+            raise EngineDied("the engine restarted while this request was running; it was not completed")
         btrace("send>", text[:60])
         try:
             with self.wlock:
-                self.proc.stdin.write(text + "\n")
-                self.proc.stdin.flush()
+                proc.stdin.write(text + "\n")
+                proc.stdin.flush()
         except (OSError, AttributeError, ValueError):    # the pipe is gone (or a restart's close() took the process;
             # #6055: close() closed stdin - a write then raises ValueError, which reached the client as a 400 "malformed")
             if getattr(self, "closing", False):
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died() from None
 
-    def _send_for(self, born: int, text: str):
-        """#4451: a line meant for the engine process `born`.  After a restart the same slot number belongs to another
-        request of the new process: a BSTOP or BYIELD that followed the old request would end that one."""
-        if self.gen != born:
-            raise EngineDied("the engine restarted while this request was running; it was not completed")
-        self._send(text)
+    def _return_client(self, request: _DynamicRequest) -> None:
+        with self.slot_cv:
+            clients = self._clients
+            if clients is not None and clients.get(request.client) is request:
+                del clients[request.client]
+                self.slot_cv.notify_all()
 
-    def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool) -> None:
+    def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool,
+                            request: _DynamicRequest | None = None) -> None:
         """#4451: a request left (cancel, disconnect, error) and the engine has not yet given the line that ends its
         exchange (`until`: DONE of a solo read, BADM of an admission) while it said nothing for DRAIN_TIMEOUT_S.  The control lines (and the
         admission's slot) stay with this exchange - nobody else is given them - until the engine confirms, so what it
         still prints can not reach a later request.  The engine silent for QUARANTINE_S more: it is ended.  (Only after a STOP or
         BSTOP, and only for silence: a generation that is still producing lines is never cut off.)"""
         busy = releasing = claims = None
-        if slot is not None:
+        if slot is not None and request is None:
             busy, releasing, claims = self.slot_busy, self.slot_releasing, self.slot_claims
             if self.gen != born or slot >= len(busy):   # #5657: restart() moves gen before its objects
                 slot = None
@@ -1759,7 +1850,9 @@ class StrataEngine:
                 cont = bool(until == "BADM" and line and line.startswith("BADM ") and line.split()[2:3] == ["1"])
                 if slot is not None and self.gen == born:
                     if cont and self.alive():
-                        self._release_slot_when_done(slot, None, born)      # it went on in the slot: BSTOP, free at BDONE
+                        self._release_slot_when_done(slot, None, born, request)
+                    elif request is not None:
+                        self._return_client(request)
                     else:
                         with self.slot_cv:
                             busy[slot] = False
@@ -1784,11 +1877,16 @@ class StrataEngine:
         stopped = False
         beat = time.monotonic()
         held = NO_LINE                               # a line read while looking for a token's LP line
+        born = getattr(self, "gen", None)
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
 
         def send_stop():
+            # A dynamic admission only reserves the request. Its prompt is read after BADM;
+            # the targeted BSTOP below owns cancellation, never a global STOP during another read.
+            if self._ctl_mode == "batch" and self._clients is not None:
+                return
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
-                self._send("STOP")
+                self._send("STOP", born)
         while True:
             if held is not NO_LINE:
                 line, held = held, NO_LINE
@@ -1958,7 +2056,7 @@ class StrataEngine:
                 return None
             if line is None:
                 return None
-            if line.startswith("BDONE "):
+            if isinstance(line, str) and line.startswith("BDONE "):
                 return line
         return None
 
@@ -1969,28 +2067,32 @@ class StrataEngine:
         if self.gen == born and self.alive():
             self._silent(what)
 
-    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None):
+    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None,
+                                request: _DynamicRequest | None = None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
         come before BDONE, all but the last are what the slot holds then (the next turn of its conversation)."""
-        if slot >= len(self.slot_q):                    # the engine restarted with fewer slots: this one is gone
+        if request is None and slot >= len(self.slot_q):
             return
         if born is not None and self.gen != born:       # #4451: the engine this slot belonged to is gone; BSTOP now would stop
             return                                      # (and the wait below would read) a request of the NEW engine
         born = self.gen if born is None else born
         try:
-            self._send(f"BSTOP {slot}")
+            self._send(f"BSTOP {slot}", born)
         except EngineDied:
             pass
-        q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
-        releasing, claims = self.slot_releasing, self.slot_claims
-        if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
-            return               # do): these sets may be the NEW engine's, whose request holds this slot number now
-        with self.slot_cv:
-            # Transfer the claim before the waiter can free the slot. A queued BDONE may let the next request
-            # claim it immediately; the previous request must not discard that new claim afterwards.
-            releasing.add(slot)
-            claims.discard(slot)
+        if request is not None:
+            q = request.lines
+        else:
+            q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+            releasing, claims = self.slot_releasing, self.slot_claims
+            if self.gen != born:     # #5657: never change the successor's claims
+                return
+            with self.slot_cv:
+                # Transfer the claim before the waiter can free the slot. A queued BDONE may let the next request
+                # claim it immediately; the previous request must not discard that new claim afterwards.
+                releasing.add(slot)
+                claims.discard(slot)
 
         def wait():
             end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
@@ -2007,7 +2109,9 @@ class StrataEngine:
                     tail = []
                     break
                 end = time.monotonic() + self.QUARANTINE_S
-                if line.startswith("BT "):
+                if not isinstance(line, str):    # a BPROGRESS snapshot, not a token
+                    continue
+                if stream and line.startswith("BT "):
                     try:
                         tail.append(int(line.split()[2]))
                     except (IndexError, ValueError):
@@ -2022,6 +2126,9 @@ class StrataEngine:
                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
+            if request is not None:
+                self._return_client(request)
+                return
             held[slot] = tail[:-1] if stream and tail else []
             with self.slot_cv:
                 busy[slot] = False
@@ -2334,15 +2441,9 @@ class StrataEngine:
                                    ling32=getattr(self, "ling32_engine", False),
                                    split=getattr(self, "split_engine", False),
                                    q4s=getattr(self, "q4s_engine", False))   # (the hold's key goes on per leg: leg_keys below)
-        # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
-        # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
-        # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
+        # The parser can finish after another request has taken the control lines.
+        # Keep both admission LPs and in-band batch LPs on their own request.
         want_lp = top_logprobs(sampling or {}) is not None
-        info = getattr(self, "info", None) or {}
-        dynamic = bool(info.get("dynamic_kv_slots"))
-        exclusive = dynamic and (want_lp or (bool(embeddings) and info.get("dynamic_slot_vision") != 1))
-        slot_prefix_cache = dynamic and not exclusive and bool(info.get("dynamic_prefix_cache"))
-        priority = " priority=1" if dynamic and (sampling or {}).get("strata_priority") == "high" else ""
         if want_lp:
             cancel._strata_lp_lines = LPLines(cancel)
         out: list[int] = []
@@ -2367,7 +2468,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not dynamic) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and self._clients is None) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2376,6 +2477,7 @@ class StrataEngine:
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        request = None
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
@@ -2393,14 +2495,19 @@ class StrataEngine:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
+                clients = self._clients
+                dynamic = clients is not None
+                exclusive = dynamic and ((want_lp and self.info.get("slot_logprobs") != 1) or
+                                         (bool(embeddings) and self.info.get("dynamic_slot_vision") != 1))
+                priority = " priority=1" if dynamic and (sampling or {}).get("strata_priority") == "high" else ""
                 with self.slot_cv:
-                    busy = any(self.slot_busy)
+                    busy = bool(clients) if dynamic else any(self.slot_busy)
                     alone = not busy and self.waiting == 0
                 if exclusive and busy:
                     self.ctl.release()
                     holding = False
                     with self.slot_cv:
-                        if any(self.slot_busy) and not cancel.is_set():
+                        if clients and not cancel.is_set():
                             self.slot_cv.wait(timeout=0.25)
                     if cancel.is_set():
                         return
@@ -2431,7 +2538,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", born)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2454,7 +2561,7 @@ class StrataEngine:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
-                                self._send_for(born, f"BYIELD {reserved}")
+                                self._send(f"BYIELD {reserved}", born)
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q):
                         while pending:
@@ -2491,7 +2598,16 @@ class StrataEngine:
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                 while True:
-                    if slot is None:
+                    if clients is not None:
+                        # A dynamic BGEN names a request, not a physical lane. Never pick or inherit a slot.
+                        with self.slot_cv:
+                            slot = self._next_client
+                            while slot in clients:
+                                slot = (slot + 1) & 0x7fffffff
+                            self._next_client = (slot + 1) & 0x7fffffff
+                            request = _DynamicRequest(slot, getattr(cancel, "_strata_request_id", None), len(prompt), began)
+                            clients[slot] = request
+                    elif slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
                         # the start of this prompt (its conversation's last turn), else the one used longest ago.
                         # With none free the control lines are given back while waiting: a slot can be held by a read
@@ -2505,17 +2621,6 @@ class StrataEngine:
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
-                                if dynamic and slot is None:
-                                    slot = self.batch
-                                    self.slot_q.append(queue.Queue())
-                                    self.slot_busy.append(False)
-                                    self.slot_order.append(slot)
-                                    self.slot_group.append(0)
-                                    self.slot_held.append([])
-                                    self.slot_prompt.append([])
-                                    self.slot_used.append(0.0)
-                                    self.slot_live.append(None)
-                                    self.batch += 1
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2555,7 +2660,7 @@ class StrataEngine:
                                     return
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
-                    if self._yielded is not None:           # it gave way: the others waiting then go first
+                    if not dynamic and self._yielded is not None:   # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
@@ -2570,8 +2675,9 @@ class StrataEngine:
                             holding = True
                             raise EngineDied("the engine restarted while this request waited for it; it was not completed")
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                    while not sq[slot].empty():
-                        sq[slot].get_nowait()
+                    responses = request.lines if request is not None else sq[slot]
+                    while request is None and not responses.empty():
+                        responses.get_nowait()
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     if embeddings:
@@ -2579,25 +2685,28 @@ class StrataEngine:
                         head = f"BGENI {slot} {left}{leg_keys()}{pf}{dynamic_keys} {embeddings}"
                     else:
                         head = f"BGEN {slot} {left}{leg_keys()}{pf}{sr}{priority}"
-                    live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": began, "first_token": None}
+                    live = None
+                    if request is None:
+                        live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
+                                "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
+                                "started": began, "first_token": None}
+                        self.slot_live[slot] = live
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings and not dynamic:
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", born)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
-                    self.slot_held[slot] = []               # the admission overwrites what the slot held
-                    if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
-                        self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
+                    if request is None:
+                        self.slot_held[slot] = []               # the admission overwrites what the slot held
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
+                            self.slot_prompt[slot] = list(prompt)   # Inkling: a ckpt=0 pass keeps the first pass's checkpoint (#7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
@@ -2609,12 +2718,12 @@ class StrataEngine:
                         nonlocal asked
                         if (not dynamic and not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
-                            self._send_for(born, f"BYIELD {slot}")
+                            self._send(f"BYIELD {slot}", born)
                             asked = True
 
                     def note_progress():
                         # the terminal layer's live prompt counter (the batch admission path)
-                        if self.progress and live["state"] == "reading":
+                        if live is not None and self.progress and live["state"] == "reading":
                             live["prompt_read"] = self.progress[0]
                     try:
                         for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
@@ -2631,7 +2740,8 @@ class StrataEngine:
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
-                        if not (self._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
+                        unavailable = str(e).startswith("BGEN: no such free slot") or str(e) == f"BGEN: slot {slot} is busy"
+                        if not (self._ctl_erred and unavailable and left >= 1 and not cancel.is_set()):
                             raise
                         refused += 1
                         print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
@@ -2639,11 +2749,15 @@ class StrataEngine:
                         if refused > self.BGEN_REFUSALS_MAX:
                             raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
                                       retry_after=5) from e
-                        self.slot_live[slot] = None
-                        self.slot_held[slot] = []
+                        if request is not None:
+                            self._return_client(request)
+                            request = None
+                        else:
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
+                            self._park_slot(slot)
                         phase = "none"
                         self._ctl_erred = False
-                        self._park_slot(slot)
                         slot = None
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
@@ -2657,7 +2771,7 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if not cont:
                         self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
-                    if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
+                    if not dynamic and not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
                     break
@@ -2665,45 +2779,67 @@ class StrataEngine:
                 holding = False
                 if not cont:
                     return
-                if slot_prefix_cache and isinstance(self.last, dict):
+                if dynamic and self.info.get("dynamic_prefix_cache") and isinstance(self.last, dict):
                     # The admission did not read a prompt. Its logical slot reports the actual work in BDONE.
                     self.last = {**self.last, "reused": None, "prompt_read": None}
                 # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                 adm_tok = len(out) > adm_from
-                live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
-                            generated=len(out))
+                if live is not None:
+                    live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
+                                generated=len(out))
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 going_solo = False
+                beat = time.monotonic()
                 while True:
+                    if dynamic and cancel.is_set() and not stop_sent:
+                        self._send(f"BSTOP {slot}", born)
+                        stop_sent = True
                     try:
-                        line = sq[slot].get(timeout=10.0)
+                        line = responses.get(timeout=0.5 if dynamic else 10.0)
                     except queue.Empty:
                         if self.gen != born:                # #4451: the engine it was admitted on is gone (and so is its slot)
                             phase = "none"
                             raise EngineDied("the engine restarted while this request was running; it was not completed")
-                        if cancel.is_set() and not stop_sent:
-                            self._send_for(born, f"BSTOP {slot}")
+                        if not dynamic and cancel.is_set() and not stop_sent:
+                            self._send(f"BSTOP {slot}", born)
                             stop_sent = True
-                        yield None
+                        if not dynamic or time.monotonic() - beat >= 10.0:
+                            beat = time.monotonic()
+                            yield None
                         continue
                     if line is None:
                         phase = "none"
                         raise self._engine_died()
+                    if isinstance(line, dict):               # this client's BPROGRESS, not the global PP
+                        if cancel.is_set():
+                            continue
+                        cancel._strata_progress = line
+                        try:
+                            yield None
+                        finally:
+                            cancel._strata_progress = None
+                        continue
                     if line.startswith("BT "):
-                        t = int(line.split()[2])
+                        fields = line.split(maxsplit=3)
+                        t = int(fields[2])
+                        if want_lp and dynamic:
+                            if len(fields) != 4 or not fields[3].startswith("LP "):
+                                raise EngineDied("the engine omitted a requested batch logprob")
+                            cancel._strata_lp_lines.append((t, fields[3]))
                         out.append(t)
-                        live["generated"] = len(out)
-                        if live["first_token"] is None:
-                            live.update(state="decoding", first_token=first_at or time.time())
+                        if live is not None:
+                            live["generated"] = len(out)
+                            if live["first_token"] is None:
+                                live.update(state="decoding", first_token=first_at or time.time())
                         if cancel.is_set():
                             if not stop_sent:
-                                self._send_for(born, f"BSTOP {slot}")
+                                self._send(f"BSTOP {slot}", born)
                                 stop_sent = True
                             continue
                         yield t
                         if not dynamic and not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
-                            self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
+                            self._send(f"BSTOP {slot}", born)   # alone now: on with the drafts (below)
                             going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
@@ -2711,9 +2847,11 @@ class StrataEngine:
                         self._apply_bdone(f)
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if not dynamic and len(out) > gen0 else []
+                        if not dynamic:
+                            self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
-                            self.slot_held[slot] = []
+                            if not dynamic:
+                                self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
@@ -2745,12 +2883,12 @@ class StrataEngine:
                 if phase in ("solo", "admit") and self._ctl_erred:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
-                    self._send_for(born, "STOP")
+                    self._send("STOP", born)
                     if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
                         undrained = "DONE"
                 elif phase == "admit":
-                    if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
-                        self._send_for(born, "STOP")
+                    if request is None and len(out) == adm_from:  # a legacy BGEN reads on the control lines
+                        self._send("STOP", born)
                     line = self._drain_control("BADM", born=born, lines_q=lines_q)
                     if line and line.startswith("BADM "):
                         admission_pending = line.split()[2:3] == ["1"]
@@ -2764,11 +2902,11 @@ class StrataEngine:
             if undrained is not None:
                 # #4451: the engine has not said it is done with this request; whatever it prints later must not be read
                 # by the next one.  The control lines (and the admission's slot) stay quarantined until it does.
-                self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding)
+                self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding, request)
                 holding, handed = False, True
             bdone_in = False
             if phase == "slot" and slot is not None and out and out[-1] in self.batch_eos_ids and self.gen == born:
-                bd = self._bdone_after_eos(slot, q=sq[slot])    # (#1869) the slot's figures, not the admission's
+                bd = self._bdone_after_eos(slot, q=responses)    # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
                     admission_pending = False
@@ -2807,7 +2945,13 @@ class StrataEngine:
                     busy[reserved] = False
                     claims.discard(reserved)
                     self.slot_cv.notify_all()
-            if slot is not None and same and not handed and slot < len(busy):
+            if request is not None:
+                if not handed:
+                    if phase == "slot" and not bdone_in:
+                        self._release_slot_when_done(request.client, None, born, request)
+                    else:
+                        self._return_client(request)
+            elif slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
                 used[slot] = time.time()
                 if phase == "slot" and bdone_in:
@@ -2950,8 +3094,23 @@ class StrataEngine:
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
 
+    def dynamic_views(self) -> tuple[list[dict], list[dict]]:
+        """Snapshot requests and the lanes the engine has actually bound, at the same instant."""
+        with self.slot_cv:
+            now = time.time()
+            logical = [r.view(now) for r in (self._clients or {}).values()]
+            lanes = {r["lane"]: r for r in logical if r["lane"] is not None}
+            # Older dynamic engines never report physical assignments.
+            if logical and not lanes and not self.info.get("strata_v2"):
+                return [], logical
+            slots = [{"slot": b, **lanes[b]} if b in lanes else {"slot": b, "state": "idle", "held_tokens": 0}
+                     for b in range(self.batch)]
+            return slots, logical
+
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
+        if self._clients is not None:
+            return self.dynamic_views()[0]
         now, view = time.time(), []
         for b in range(self.batch):
             r = self.slot_live[b]
@@ -5858,7 +6017,18 @@ class Service:
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
                 running = len(self.live_reqs)
-            slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
+            if (getattr(self.engine, "info", None) or {}).get("dynamic_kv_slots") and hasattr(self.engine, "dynamic_views"):
+                slots, logical = self.engine.dynamic_views()
+                live["logical_requests"] = logical
+                current = next((r for r in logical if r["request_id"] == s.get("request_id")), None)
+                if current is not None and s.get("busy"):
+                    live["reused"] = current["reused"]
+                    if state == "reading":
+                        live["prompt_read"], live["prompt_total"] = current["position"], current["prompt_tokens"]
+                        live["prefill_tok_s_mean"] = (round(current["prompt_read"] * 1000 / current["read_ms"], 1)
+                                                      if current["read_ms"] and current["prompt_read"] is not None else None)
+            else:
+                slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
             # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
             if PAR_COUNTERS:
@@ -6739,6 +6909,8 @@ class Service:
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
                         if par:
+                            if (getattr(self.engine, "info", None) or {}).get("dynamic_kv_slots"):
+                                st["request_id"] = request_id
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
@@ -6921,6 +7093,9 @@ class Service:
                             finish = "length"
                             break
                         if len(segments) > segments_before and segments[-1].get("finish") == "pool":
+                            if par and not n and segments[-1].get("generated") == 0 and not cancel.is_set():
+                                finish = "error"
+                                raise PoolFull("KV pool full: no room for the first token; try again when a request finishes")
                             finish = "length"
                             break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
@@ -7447,15 +7622,16 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 # ------------------------------------------------------------------------------------------------ OpenAI
 
 
-def prompt_progress(svc: Service):
+def prompt_progress(svc: Service, cancel=None):
     """The last PP line as llama.cpp's `prompt_progress`, so a client written for llama.cpp reads both servers: the
     same four fields, `time_ms` elapsed since prompt reading started, and `processed` counting from token 0 so that a
     client takes the reused prefix out with `cache` (llama.cpp's rule: the timed progress is
     `(processed-cache)/(total-cache)`).  None when there is nothing to say: no PP yet, or the line that says the prompt
     is read.  An engine too old to print RESUME gives `cache` 0, which only makes a reused prefix count as work."""
     engine = svc.engine
-    if getattr(engine, "batch", 0):      # --batch: the engine's progress is one global line, not this request's
-        return None
+    if getattr(engine, "batch", 0):      # only BPROGRESS names a client; a global PP may belong to another
+        step = getattr(cancel, "_strata_progress", None)
+        return step if step and step["total"] - step["processed"] > PP_DONE_TAIL else None
     progress = getattr(engine, "progress", None)
     if not progress:
         return None
@@ -7508,7 +7684,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
-            pp = prompt_progress(svc) if want_progress else None
+            pp = prompt_progress(svc, cancel) if want_progress else None
             if pp is not None:
                 yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
@@ -8971,11 +9147,9 @@ def make_handler(svc: Service):
             # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
             # alternatives) until it ends, so a long one holds a lot: streaming hands each entry out with its chunk.
             refuse_for_split(svc.engine, req)                 # (before the batch-slot rule below: its message would say to run without --parallel)
-            if top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1:
-                # --parallel/--batch: a slot's "BT <slot> <id>" lines carry no LP line, and the batched loop never
-                # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
-                # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
-                # only, which a client cannot tell from the model's own answer, so the longer one is refused.
+            if (top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1 and
+                    (getattr(svc.engine, "info", None) or {}).get("slot_logprobs") != 1):
+                # Older engines only report LP for a single admission token.
                 raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
                                  'run the server without "--parallel" for longer replies')
             n_vocab = len(getattr(svc.tok, "tokens", ())) or None

@@ -258,11 +258,42 @@ is deferred, an inexpensive suffix can run first. Mixed windows keep their exist
 
 To ask for high priority, send `"strata_priority": "high"` in the JSON request. At a window boundary the engine
 can pause a lower-priority request and return its KV blocks to the pool. The paused stream stays open. When space
-returns, the request starts again at its next token, keeping the tokens already sent. Image and logprobs requests
-run one at a time on the solo path.
+returns, the request starts again at its next token, keeping the tokens already sent. The engine reports
+`dynamic_slot_vision=1` when image requests can share the lanes. Otherwise they wait for a solo turn.
+Older engines handle logprobs on a solo turn with `max_tokens: 1`. V2 reports `slot_logprobs=1`
+and can return a probability for each output token while other requests run.
 
 `GET /metrics` reports the pool's `free` cells, cells bound to GPU execution slots (`slots`), and cells held by
 requests waiting for their turn (`detached`).
+
+### Continuous batching on a single CUDA GPU (experimental)
+
+For Qwen4 with DFlash2 and all experts on the GPU, set `STRATA_V2=1` in the engine environment.
+Use `--batch 2` or more, `--kv int8`, `--kv-resident`, `--kv-pool-tokens`, `--kv-share-prefix`,
+`--elastic-slot-vram`, `--no-prefill-borrow` and a positive prompt and conversation cache budget.
+This enables dynamic slots, prefix caching, chunked reads and the single-stream verifier and draft policy.
+Use a matching server and engine.
+
+`--batch` sets the number of physical lanes. Each request keeps its own ID, even when paused or moved.
+`/metrics` shows the lanes under `live.slots` and the requests under `live.logical_requests`.
+An output limit caps generation. KV and index backing grow as the request reaches each block.
+When the engine runs out of space before the first token, retry the request after the delay in `Retry-After`.
+When it runs out after returning tokens, Chat Completions reports `length` and `truncated: true`.
+
+Long prompts alternate chunks. While another request is generating, the engine sizes each slice from the
+last measured prefill and verification times. Compatible requests can wait for a common prefix that is
+still being read. They resume only after the matching model state is saved. A cancelled reader releases
+its followers. Requests with different speed projection settings take separate turns.
+
+`STRATA_V2_GPU_POOL=1` shares one GPU KV window of `--kv-resident` cells per attention layer across all
+lanes. The larger `--kv-pool-tokens` budget still describes host memory. Active branches can share complete
+GPU index pages. A rewind takes a private copy before writing. `STRATA_V2_QSA_SCAN=1` together with
+`STRATA_BATCH_QSA_STREAM_OPT=1` lets two sequences score common index blocks together for up to eight
+queries in total. Each sequence selects its own keys.
+
+For two lanes, `STRATA_V2_DRAFT=1` also tries a shared DFlash2 graph when the pair commits up to eight rows
+and uses BF16 draft rings with DP4A block projections. The start-up log says which path was selected.
+To exercise the scheduler, run `python terminal/tools/dynamic_batch_test.py --help` for the native test inputs.
 
 ### Long prompts that move from solo to a batch slot
 

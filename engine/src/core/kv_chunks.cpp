@@ -12,6 +12,7 @@ int32_t KvChunkMap::Storage::take() {
     const int32_t c = free.back();
     free.pop_back();
     ++refs[(size_t) c];
+    ++generation[(size_t) c];
     return c;
 }
 void KvChunkMap::Storage::drop(int32_t c) {
@@ -55,6 +56,7 @@ void KvChunkMap::init(int64_t n) {
     lanes_.clear();
     storage_ = std::make_shared<Storage>();
     storage_->refs.assign((size_t) std::max<int64_t>(n, 0), 0);
+    storage_->generation.assign(storage_->refs.size() + 1, 0);
     storage_->free.reserve((size_t) n_chunks()); // drop() never allocates, including on destruction
     for (int64_t c = n_chunks() - 1; c >= 0; --c) storage_->free.push_back((int32_t) c);
 }
@@ -234,6 +236,7 @@ bool KvChunkMap::plan_share(std::span<const int32_t> held, const Prefix& p, int6
         if (c < old_held && refs[(size_t) old] == 1) continue;
         if (free.empty()) return false;
         const int32_t fresh = free.back(); free.pop_back();
+        plan.allocated.push_back(fresh);
         ++refs[(size_t) fresh];
         if (c < old_held) { --refs[(size_t) old]; copies.emplace_back(old, fresh); }
         table[(size_t) c] = fresh;
@@ -241,6 +244,8 @@ bool KvChunkMap::plan_share(std::span<const int32_t> held, const Prefix& p, int6
     return true;
 }
 void KvChunkMap::commit_share(SharePlan& plan, std::vector<Copy>& copies) {
+    // A prefix replacement can free and immediately recycle a chunk in the same transaction.
+    for (int32_t c : plan.allocated) ++storage_->generation[(size_t) c];
     storage_->refs.swap(plan.refs);
     storage_->free.swap(plan.free);
     copies = std::move(plan.copies);

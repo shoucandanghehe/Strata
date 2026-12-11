@@ -5,9 +5,24 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 
+#include <span>
 #include <string>
 
 namespace strata::core {
+
+// A preempted request returns its pool chunks. Size and capture a fully owned
+// image, reading a detached request through its reservation, not the lane's table.
+struct ConversationKvSpill {
+    const SessionState& shape;
+    const ModelGeometry& g;
+    int64_t upto;
+    std::span<const int32_t> chunks;
+
+    bool add_bytes(size_t& bytes, std::string& error) const;
+    bool save(std::vector<ConversationKv>& out, std::string& error) const;
+private:
+    QsaState source(int64_t layer) const;
+};
 
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).

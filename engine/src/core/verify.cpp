@@ -49,6 +49,7 @@
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/nv8211.hpp"
+#include "strata/core/kv_pool.hpp"
 #endif
 namespace {
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
@@ -857,10 +858,7 @@ Verifier::~Verifier() {
 #ifdef STRATA_WITH_LOOP
     if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
 #endif
-    for (auto& kv : exec_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
-    for (auto& kv : commit_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+    batch_graphs_.clear();
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
@@ -2725,7 +2723,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 // Precompute batch QSA slot groups & mode flags so selection, resolve, and attention can be batched
                 // across distinct slots (even with kv_mode==1 streamed KV).
-                bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb;
+                // A global CLOCK hand must not be advanced by two CTAs, nor may a later
+                // resolve evict an earlier lane's selection before its attention completes.
+                const bool global_pages = st.host.gpu.directory != nullptr;
+                static const bool prefix_scan = env_on("STRATA_V2_QSA_SCAN");
+                bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb &&
+                                     (!global_pages || (prefix_scan && te - tb <= 8));
+                const int pool_rows = st.host.gpu.directory
+                    ? (int) (st.n_slots / ((cap_ + s.page_size - 1) / s.page_size + 1)) : n;
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::KvResolveGroups rg{};
                 if (stream_opt_ok) {
@@ -2748,7 +2753,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         sg.first[sg.ng] = first - tb;
                         sg.ntok[sg.ng] = ntok;
                         ++sg.ng;
-                        if (sx.kv_mode == 1) {
+                        if (sx.kv_mode == 1 && !global_pages) {
                             // Never split one slot across two concurrent resolve groups; if ntok*max_pages_per_q
                             // exceeds this slot's resident capacity (or n_slots < 1024), fall back to the default loop.
                             const int64_t min_slots = std::max<int64_t>((int64_t) ntok * max_pages_per_q, 1024);
@@ -2773,7 +2778,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             ++rg.ng;
                         }
                     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (stream_opt_ok && sg.ng == 2 && (global_pages || rg.ng == 2) && te - tb <= 8) {
+                        const auto& a = slot_ss(tb).qsa_states[qi];
+                        const auto& b = slot_ss(tb + sg.first[1]).qsa_states[qi];
+                        if (a.prefix_pool && a.prefix_pool == b.prefix_pool && a.host.chunk_shift == b.host.chunk_shift) {
+                            sg.chunk[0] = a.host.chunk;
+                            sg.chunk[1] = b.host.chunk;
+                            sg.chunk_shift = a.host.chunk_shift;
+                            sg.n_chunks = (int32_t) (a.prefix_pool->total_cells() / a.prefix_pool->chunk_cells());
+                        }
+                    }
+#endif
                 }
+                // Share the read-only score pass even when the CLOCK directory
+                // requires ordered resolve + attention for each sequence.
+                const bool grouped_scores = stream_opt_ok && (!global_pages || sg.ng == 2);
+                stream_opt_ok = stream_opt_ok && !global_pages;
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
                 if (batch_rec_ && g_qsa_slots && !stream_opt_ok)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
@@ -2789,7 +2810,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
                         const int n_rows = te - tb;
-                        if (stream_opt_ok) {
+                        if (grouped_scores) {
                             if (!strata::kernels::qsa_block_scores_slot_groups(
                                     sg, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, s,
                                     scores_ + (size_t) tb * max_blocks_, ns)) {
@@ -3194,6 +3215,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                     }
                 } else if (batch_rec_) {   // each slot's rows select and attend over its own K/V (slot_runs: a launch per run)
+                    if (!sidem && grouped_scores) idx_select(cs);
                     if (sidem) {
                         if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                             err = "verify: the indexer's branch could not join";
@@ -3207,10 +3229,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     for (int t = tb; t < te;) {
                         const int first = t;
-                        t = run_end(first, te, slot_runs);
+                        t = run_end(first, std::min(te, first + pool_rows), slot_runs);
                         const int m = t - first;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
-                        if (!sidem) {
+                        if (!sidem && !grouped_scores) {
                             qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID, step_ + first * kStepCount, m,
                                              max_blocks_, s, scores_ + (size_t) first * max_blocks_, cs);
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
@@ -3243,20 +3265,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 11, grp);
                 const int32_t* const attn_step = tree_rec_ ? (step_tree_attn_ + tb * kStepCount) : (step_ + tb * kStepCount);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
-                stamp(l, 12, grp);
-                if (qbr) join(0);   // the query, for attention
-                const QsaAttnPools pools = qsa_attn_pools(st);
-                // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
-                static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                          attn_step, cap_, s,
-                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
-                {
-                strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                for (int row = tb; row < te; row += pool_rows) {
+                    const int count = std::min(pool_rows, te - row);
+                    const auto* steps = attn_step + (row - tb) * kStepCount;
+                    qsa_kv_resolve(st, *g_, sel_ + (size_t) row * cap_, steps, count, cap_, cs);
+                    if (row == tb) {
+                        stamp(l, 12, grp);
+                        if (qbr) join(0);   // the query, for attention
+                    }
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
+                    static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+                    if (!(split_attn && qsa_decode_attn_split(qcur_ + row * NH * HD, pools, sel_ + (size_t) row * cap_,
+                                                              steps, cap_, s,
+                                                              attn_scratch_ + (size_t) row * attn_scratch_floats_,
+                                                              (uint64_t) count * (uint64_t) attn_scratch_floats_, attn_ + row * NH * HD, count, cs)))
+                    {
+                        strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+                        qsa_decode_attn_batch(qcur_ + row * NH * HD, pools, sel_ + (size_t) row * cap_, steps, cap_,
+                                              s, attn_scratch_ + (size_t) row * attn_scratch_floats_, attn_ + row * NH * HD, count, cs);
+                    }
                 }
                 }
                 stamp(l, 13, grp);
@@ -4232,7 +4260,7 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     if (solo_graph_session_ != ss_) {
-        // The solo kernels capture this session's addresses. Batch graphs are independently keyed by slot.
+        // The solo kernels capture this session's addresses. Batch graphs have a separate cache.
         if (solo_graph_session_ != nullptr) {
             if (!wait_commit(err)) return false;
             for (auto* table : {&exec_, &exec_nr_})
@@ -6123,9 +6151,45 @@ void Verifier::set_slot_mrope(const int32_t* device_arena, int32_t stride) {
 #endif
 }
 
-bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
-    if (ex != nullptr) return true;
+void Verifier::enable_v2_batch_graphs() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    v2_batch_graphs_ = true;
+#endif
+}
+
+Verifier::BatchGraphs::~BatchGraphs() {
+    if (window) cudaGraphExecDestroy(window);
+    if (commit) cudaGraphExecDestroy(commit);
+}
+
+bool Verifier::bind_batch_graph(cudaGraphExec_t& exec, cudaGraph_t graph, const char* what, std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (exec) {
+        // The new capture has the actual slots' kernel arguments, including pointers nested in
+        // grouped GDN/QSA arguments, MRoPE tables, tail snapshots and per-slot commit buffers.
+        cudaGraphExecUpdateResultInfo info{};
+        const cudaError_t status = cudaGraphExecUpdate(exec, graph, &info);
+        if (status == cudaSuccess) {
+            graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (status != cudaErrorGraphExecUpdateFailure) {
+            err = std::string(what) + "graph update: " + cudaGetErrorString(status);
+            return false;
+        }
+        // Same run lengths need not imply identical CUDA topology. Use the already captured
+        // replacement; release the old executable before asking the LRU for more VRAM.
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata %sgraph update refused (%d); instantiating the new capture\n",
+                     what, (int) info.result);
+        cudaGraphExecDestroy(exec);
+        exec = nullptr;
+    }
+#endif
+    return instantiate_evicting(exec, graph, batch_key_, what, err);
+}
+
+bool Verifier::capture_batch(const int* rows, int S, int hbase, cudaGraphExec_t& ex, std::string& err) {
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -6149,21 +6213,15 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+    const bool made = bind_batch_graph(ex, graph, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
-    std::string list;
-    for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
-    std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
     return true;
 }
 
-bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
-    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
-    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
-    if (cex != nullptr) return true;
+bool Verifier::capture_commit_batch(const int* rows, int S, cudaGraphExec_t& cex, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -6276,7 +6334,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
+    const bool made = bind_batch_graph(cex, graph, "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
     return made;
 }
@@ -6320,7 +6378,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
 
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
-    const auto key = bkey(rows, S, hbase);
+    const auto& key = batch_key_;
     cudaGraphExec_t& sex = save_bm_[key];
     cudaGraphExec_t& cex = dcommit_bm_[key];
     if (sex != nullptr && cex != nullptr) return true;
@@ -6464,9 +6522,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
-    const auto key = bkey(rows, S, hbase);
-    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
-    if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
+    cudaError_t le = cudaGraphLaunch(batch_graphs_.at(batch_key_).window, cs_);
+    if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[batch_key_], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
@@ -6479,7 +6536,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    const auto it = dcommit_bm_.find(bkey(rows, S, hbase));
+    const auto it = dcommit_bm_.find(batch_graph_key(rows, S, hbase, ar_off_, false));
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
@@ -6513,28 +6570,17 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
 
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {
     evicted = false;
-    auto old = exec_bm_.end();
-    uint64_t oldest = UINT64_MAX;
-    for (auto it = exec_bm_.begin(); it != exec_bm_.end(); ++it) {
+    auto old = batch_graphs_.end();
+    for (auto it = batch_graphs_.begin(); it != batch_graphs_.end(); ++it) {
         if (it->first == keep) continue;
-        const auto u = bm_used_.find(it->first);
-        const uint64_t t = u == bm_used_.end() ? 0 : u->second;
-        if (t < oldest) { oldest = t; old = it; }
+        if (old == batch_graphs_.end() || it->second.used < old->second.used) old = it;
     }
-    if (old == exec_bm_.end()) return true;
+    if (old == batch_graphs_.end()) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before batch graph eviction failed";
         return false;
     }
-    const auto old_key = old->first;
-    if (old->second) cudaGraphExecDestroy(old->second);
-    exec_bm_.erase(old);
-    bm_used_.erase(old_key);
-    auto commit_old = commit_bm_.find(old_key);
-    if (commit_old != commit_bm_.end()) {
-        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
-        commit_bm_.erase(commit_old);
-    }
+    batch_graphs_.erase(old);
     evicted = true;
     return true;
 }
@@ -6725,7 +6771,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     }
     if (freed > 0)
         std::fprintf(stderr, "strata verify: no VRAM for a new window graph: freed the graphs of %d older batch slot "
-                             "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed, exec_bm_.size());
+                             "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed, batch_graphs_.size());
     // #3702: a single-request window with nothing of a batch left to free: free the graphs of other window sizes
     int freed_sizes = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted && keep_t > 0;) {
@@ -6790,17 +6836,37 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
-    // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
-    // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
-    const auto key = bkey(rows, S, hbase);
+    // A deferred pipeline may still need an earlier window's commit, so it always uses exact keys.
+    // V2 run_slot_rows has joined the previous window and its asynchronous commit before rebinding.
+    last_batch_ = false;
+    const bool by_shape = v2_batch_graphs_ && !staging_deferred_;
+    batch_key_ = batch_graph_key(rows, S, hbase, ar_off_, by_shape);
     bool evicted = false;
-    if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
-        !evict_batch_graph(key, evicted, err))
+    if (batch_graph_limit_ > 0 && batch_graphs_.size() >= batch_graph_limit_ &&
+        batch_graphs_.find(batch_key_) == batch_graphs_.end() && !evict_batch_graph(batch_key_, evicted, err))
         return false;
-    bm_used_[key] = ++bm_tick_;
-    // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
-    if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
+    BatchGraphs& pair = batch_graphs_[batch_key_];
+    pair.used = ++bm_tick_;
+    const bool rebind = by_shape && pair.window &&
+                        !std::equal(rows, rows + S, pair.bound_rows.begin(), pair.bound_rows.end());
+    const bool need_window = !pair.window || rebind;
+    const bool need_commit = (!pair.commit || rebind) && !staging_deferred_ && !batch_self_commits(rows, S);
+    if ((need_window && !capture_batch(rows, S, hbase, pair.window, err)) ||
+        (need_commit && !capture_commit_batch(rows, S, pair.commit, err))) {
+        // Never leave a new window paired with the previous slots' commit (or vice versa).
+        batch_graphs_.erase(batch_key_);
         return false;
+    }
+    if (need_window) {
+        if (by_shape) pair.bound_rows.assign(rows, rows + S);
+        std::string list;
+        for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
+        if (by_shape)
+            std::fprintf(stderr, "strata verify: V2 batch graph %s over slots %s (%zu shapes kept)\n",
+                         rebind ? "rebind" : "capture", list.c_str(), batch_graphs_.size());
+        else
+            std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
+    }
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
@@ -6851,7 +6917,6 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
-    row_base_ = hbase;   // the graphs' key (and nothing else) reads it until the next stage_batch
     last_batch_ = true;
     for (int t = 0; t < S; ++t) { last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     ms_host += ms_since(t0);
@@ -6951,7 +7016,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    const cudaError_t le = cudaGraphLaunch(batch_graphs_.at(batch_key_).window, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -7105,7 +7170,9 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const bool need_sync = !batch_self_commits(last_rows_, S);
     if (need_sync) {   // (else the window has kept its rows)
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        const auto it = batch_graphs_.find(batch_key_);
+        if (it == batch_graphs_.end() || !it->second.commit) { err = "verify: missing batch commit graph"; return false; }
+        const cudaError_t le = cudaGraphLaunch(it->second.commit, cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         (void) cudaStreamQuery(cs_);   // kick the command buffer so commit overlaps immediately with drafting
     }
@@ -7306,9 +7373,10 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    const BatchGraphs& pair = batch_graphs_.at(batch_key_);
+    cudaError_t le = cudaGraphLaunch(pair.window, cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+        le = cudaGraphLaunch(pair.commit, cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)

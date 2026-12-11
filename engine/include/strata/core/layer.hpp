@@ -257,6 +257,7 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
+    size_t idx_shared_bytes = 0;    ///< immutable prefix of complete CUDA VMM pages; excludes the spare
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64

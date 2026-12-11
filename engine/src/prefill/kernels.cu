@@ -3048,7 +3048,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int d = g * 64 + threadIdx.x;
     const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
     const int64_t pos = pos0 + t;
-    const int64_t page = table[pos / page_size];
+    const int64_t page = host.resident(table, pos / page_size);
     const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
     const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
     const int64_t hrow = host.k_pool != nullptr || host.k_q != nullptr

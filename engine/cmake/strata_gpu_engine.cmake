@@ -217,6 +217,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_slots_parity_lanecell COMMAND qsa_slots_parity)
     set_tests_properties(qsa_slots_parity qsa_slots_parity_lanecell PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_slots_parity_lanecell PROPERTIES ENVIRONMENT "STRATA_ATTN_LANECELL=1")
+    if(NOT STRATA_HIP_GFX906)
+      add_test(NAME qsa_slots_parity_prefix_scan COMMAND qsa_slots_parity --prefix-scan)
+      set_tests_properties(qsa_slots_parity_prefix_scan PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "STRATA_V2=1;STRATA_V2_QSA_SCAN=1;STRATA_BATCH_QSA_STREAM_OPT=1")
+    endif()
     # fork: the Daily's decode attention (STRATA_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)

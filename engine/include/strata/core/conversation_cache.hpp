@@ -516,6 +516,30 @@ public:
         const size_t i = index_of(serial);
         return i == SIZE_MAX ? nullptr : entries_[i];
     }
+    // Under pool pressure, keep a checkpoint for the borrower and spill the complete
+    // branch. Only the cache and this lease may own it. Count releasable blocks
+    // AFTER slicing: the slice itself and other lanes can still hold some of them.
+    template<class Slice, class Fits, class Spill>
+    bool spill_tail(const Match& match, std::shared_ptr<const SavedConversation>& donor, int64_t chunk_cells,
+                    Slice slice, Fits fits, Spill spill) {
+        if (match.live || !donor || donor.use_count() != 2 || guarded_ == match.serial || donor->pinned()) return false;
+        const size_t i = index_of(match.serial);
+        if (i == SIZE_MAX || entries_[i].get() != donor.get()) return false;
+        const auto* full = donor->pool_prefix();
+        if (!full || match.tokens / chunk_cells >= (int64_t) full->chunks().size()) return false;
+
+        auto prefix = std::make_shared<SavedConversation>();
+        if (!slice(*prefix, *donor, match.tokens)) return false;
+        std::vector<const KvChunkMap::Prefix*> releasing;
+        for (const auto& layer : donor->kv)
+            if (layer.prefix) releasing.push_back(layer.prefix.get());
+        if (!fits(prefix->pool_prefix(), releasing) || !spill(*donor)) return false;
+
+        bytes_ -= donor->bytes();
+        erase(i);
+        donor = std::move(prefix);
+        return true;
+    }
     // While a borrowed entry (the donor) is being restored, parking the outgoing conversation must not evict or drop
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a

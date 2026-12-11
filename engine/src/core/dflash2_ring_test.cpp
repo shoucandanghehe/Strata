@@ -11,6 +11,7 @@
 //   4 off        : STRATA_DF2_RING_LOG=0 (env set before the run): the same rewind finds the window blank (the old behaviour), reported not asserted
 //   5 evicted    : a stash too small to keep A: the resume is cold (missing rows reported, *cold set)
 //   6 runtime    : move committed state and wrapped deferred taps to a clone with an existing draft graph
+//   7 pair       : two-slot graphs against independent slot graphs, including a changed row split on replay and log rebuild
 // Exit 0 when every assertion holds.
 #include "strata/core/dflash2.hpp"
 
@@ -54,7 +55,10 @@ bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
             for (int i = 0; i < tap_w; ++i) h[(size_t) r * (size_t) tap_w + (size_t) i] = tap_value(lineage, p0 + r, i);
-        if (cudaMemcpy(dev, h.data(), (size_t) n * (size_t) tap_w * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
+        if (cudaMemcpyAsync(dev, h.data(), (size_t) n * (size_t) tap_w * 4, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess) {
+            err = "upload";
+            return false;
+        }
         if (!d.context(dev, n, p0, err)) return false;
         std::vector<int32_t> tk((size_t) n);
         for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
@@ -97,6 +101,110 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     }
     return bad;
 }
+
+#if !defined(STRATA_USE_HIP)
+bool pair_test(Dflash2Drafter& a, Dflash2Drafter& b, float* dev, std::string& err) {
+    using D = Dflash2Drafter;
+    using Input = D::Pair::Input;
+    D::Pair pair(a, b, dev);
+    if (!pair.supported()) {
+        const char* required = std::getenv("STRATA_V2_DRAFT");
+        if (required && std::strcmp(required, "1") == 0) {
+            err = "STRATA_V2_DRAFT=1 requires a supported pair in this test";
+            return false;
+        }
+        std::printf("7 pair: skipped (requires CUDA BF16 rings, DP4A blocks and graphs)\n");
+        return true;
+    }
+    std::printf("7 pair (two physical slots, independent single-graph references)\n");
+    a.reset();
+    b.reset();
+    b.reset();  // distinct epochs and different starting positions
+    if (!feed(b, dev, 2, 0, 5, err)) return false;
+    D* slots[] = {&a, &b};
+    D refs[2];
+    for (int s = 0; s < 2; ++s) {
+        if (!refs[s].clone_alloc(a, err) || !refs[s].clone_bind(a, err) || !refs[s].copy_state_from(*slots[s], err)) return false;
+    }
+    const int width = a.n_taps() * a.n_embd();
+    std::vector<float> taps((size_t) D::kRows * width);
+    const Input rounds[][2] = {
+        {{0, 1, 0, 7}, {5, 3, 5, 19}},
+        {{4, 3, 1, 11}, {0, 1, 8, 13}},  // same graph, reversed order and different rejected gaps
+        {{0, 4, 4, 23}, {4, 4, 9, 5}},
+    };
+    for (const auto& inputs : rounds) {
+        int32_t tokens[2][D::kDrafts], ref_tokens[2][D::kDrafts];
+        float probs[2][D::kDrafts], ref_probs[2][D::kDrafts];
+        std::fill(taps.begin(), taps.end(), -7.0f);  // poison rejected rows
+        for (int s = 0; s < 2; ++s) {
+            const auto& in = inputs[s];
+            const auto ids = ids_of(s + 1, in.pos + in.count);
+            slots[s]->note_rows(ids.data() + in.pos, in.count, in.pos);
+            for (int r = 0; r < in.count; ++r)
+                for (int i = 0; i < width; ++i)
+                    taps[(size_t) (in.first + r) * width + i] = tap_value(s + 1, in.pos + r, i);
+        }
+        // Pageable H2D can return after staging. Both reference streams and the
+        // paired graph must see the same completed upload, even after reordering.
+        if (cudaMemcpy(dev, taps.data(), taps.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            err = "pair tap upload";
+            return false;
+        }
+        for (int s = 0; s < 2; ++s) {
+            const auto& in = inputs[s];
+            auto& ref = refs[s];
+            if (cudaMemcpyAsync(ref.landing(), dev + (size_t) in.first * width, (size_t) in.count * width * sizeof(float),
+                                cudaMemcpyDeviceToDevice, ref.stream()) != cudaSuccess ||
+                !ref.draft(ref.landing(), in.count, in.pos, in.anchor, ref_tokens[s], ref_probs[s], err)) return false;
+        }
+        if (!pair.launch(inputs[0], inputs[1], err) || !pair.finish(tokens[0], probs[0], tokens[1], probs[1], err)) return false;
+        for (int s = 0; s < 2; ++s) {
+            std::vector<float> rows, expected;
+            if (!slots[s]->debug_rows(rows, err) || !refs[s].debug_rows(expected, err)) return false;
+            check(slots[s]->ring_hi() == inputs[s].pos + inputs[s].count &&
+                  std::memcmp(rows.data(), expected.data(), rows.size() * sizeof(float)) == 0 &&
+                  std::memcmp(tokens[s], ref_tokens[s], sizeof(tokens[s])) == 0 &&
+                  std::memcmp(probs[s], ref_probs[s], sizeof(probs[s])) == 0,
+                  "pair matches independent slot graph: position, block rows, drafts and probabilities");
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        auto& d = *slots[s];
+        std::vector<float> kv, expected;
+        std::vector<int64_t> tags, expected_tags;
+        if (!d.debug_ring(kv, tags, err) || !refs[s].debug_ring(expected, expected_tags, err)) return false;
+        check(tags == expected_tags && std::memcmp(kv.data(), expected.data(), kv.size() * sizeof(float)) == 0,
+              "paired ring and every tag match the slot's independent graph");
+        if (s == 0) {
+            // The pair borrowed both block workspaces. A surviving slot replays its own earlier landing graph.
+            int32_t tokens[D::kDrafts], reference[D::kDrafts];
+            float probs[D::kDrafts], ref_probs[D::kDrafts];
+            const int64_t pos = d.ring_hi();
+            const int32_t token = token_of(1, pos);
+            d.note_rows(&token, 1, pos);
+            const auto solo = [&](D& slot, int32_t* output, float* prob) {
+                return cudaMemcpyAsync(slot.landing(), dev, (size_t) width * sizeof(float), cudaMemcpyDeviceToDevice, slot.stream()) == cudaSuccess &&
+                       slot.draft(slot.landing(), 1, pos, 3, output, prob, err);
+            };
+            if (!solo(d, tokens, probs) || !solo(refs[s], reference, ref_probs) || !refs[s].debug_ring(expected, expected_tags, err)) return false;
+            check(std::memcmp(tokens, reference, sizeof(tokens)) == 0 && std::memcmp(probs, ref_probs, sizeof(probs)) == 0,
+                  "single-slot graph still reads the correct landing buffer after a pair");
+        }
+        if (!d.ring_log_on()) continue;
+        const auto ids = ids_of(s + 1, d.ring_hi());
+        const int row = s == 0 ? 7 : 12;  // final paired row, not the subsequent solo update
+        if (!d.context(dev, 1, D::kRing + row, err)) return false;
+        bool cold = true;
+        d.begin_request(ids.data(), ids.size(), ids.size(), &cold);
+        if (!d.debug_ring(kv, tags, err)) return false;
+        check(!cold && d.last_rebuilt == 1 && tags == expected_tags && slot_equal(d, kv, expected, row),
+              "each slot rebuilds from its own slice of the paired activation log");
+    }
+    return true;
+}
+#endif
 
 bool runtime_image_test(const char* pack, int device, float* dev, std::string& err) {
     constexpr int head_rows = 32;
@@ -201,7 +309,11 @@ bool runtime_image_test(const char* pack, int device, float* dev, std::string& e
         check(!cold && dst.last_rebuilt == 1 && actual_tags[(size_t) first] == before_tags[(size_t) first] &&
               slot_equal(dst, actual, before, (int) first), "the saved COW log rebuilds the overwritten slot with its original bytes");
     }
+#if !defined(STRATA_USE_HIP)
+    return pair_test(src, dst, dev, err);
+#else
     return true;
+#endif
 }
 }  // namespace
 

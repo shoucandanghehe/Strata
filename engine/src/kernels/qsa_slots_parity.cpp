@@ -235,12 +235,122 @@ Result check(int fmt, int m, const int64_t* ctx, uint32_t seed) {
     return res;
 }
 
+// Capture one pair of slot runs and change both positions and chunk bindings between replays.
+// The reference materializes each slot's keys and scores one query at a time.
+bool check_prefix_scan() {
+    const auto s = k::qsa_real_shapes();
+    constexpr int shift = 10, pages = 1 << shift, trash = 12, split = 3, nq = 8;
+    const int cells = pages * (int) s.idx_block;
+    const int64_t blocks = 6 * pages + 1, qi = s.idx_n_head * s.idx_dim;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    std::mt19937 r(391);
+    std::normal_distribution<float> nd;
+    auto random = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float& f : v) f = nd(r);
+        return up(v);
+    };
+    float *a = random(blocks * s.idx_dim), *b = random(blocks * s.idx_dim), *q = random(nq * qi);
+    float *dead_a = random(s.idx_dim), *dead_b = random(s.idx_dim);
+    float* ref_b = up(std::vector<float>(blocks * s.idx_dim));
+    int32_t *ta = up(std::vector<int32_t>(6)), *tb = up(std::vector<int32_t>(6));
+    k::QsaScoreGroups groups{};
+    groups.ng = 2;
+    groups.first[1] = split;
+    groups.ntok[0] = split; groups.ntok[1] = nq - split;
+    groups.pooled[0] = a; groups.pooled[1] = b;
+    groups.dead[0] = dead_a; groups.dead[1] = dead_b;
+    groups.chunk[0] = ta; groups.chunk[1] = tb;
+    groups.chunk_shift = shift; groups.n_chunks = trash;
+    std::vector<int32_t> steps(nq * k::kStepCount);
+    int32_t* ds = up(steps);
+    float *scores = up(std::vector<float>(nq * blocks)), *ref = up(std::vector<float>(nq * blocks));
+    int32_t *ids = up(std::vector<int32_t>(nq * cap)), *ref_ids = up(std::vector<int32_t>(nq * cap));
+
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    ck(cudaStreamCreate(&stream));
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    if (!k::qsa_block_scores_slot_groups(groups, q, ds, blocks, s, scores, stream)) {
+        std::fprintf(stderr, "FAIL: grouped scoring declined the prefix scan\n");
+        std::exit(1);
+    }
+    k::qsa_block_topk(scores, ds, nq, blocks, cap, s, ids, stream);
+    ck(cudaStreamEndCapture(stream, &graph));
+    ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    struct Replay {
+        int pos_a, pos_b;
+        int32_t map_a[6], map_b[6];
+        std::vector<int> shared;
+        bool identical_copies = false;
+    };
+    const Replay cases[] = {
+        // Chunk 3 completes on the first row, not before the window. Chunk 2 follows a private chunk.
+        {4 * cells - 1, 5 * cells + 2, {0, 1, 2, 3, 4, 5}, {0, 6, 2, 3, 7, 8}, {0, 2}},
+        // COW detached 0; slot B now finishes 3 during verification. Equal trash is not a binding.
+        {5 * cells + 2, 4 * cells - 2, {0, 1, trash, 3, 4, 5}, {9, 1, trash, 3, 7, 8}, {1}},
+        {4 * cells, 4 * cells, {0, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 7, 8}, {0, 1, 2, 3}},
+        {3 * cells + 1, 2 * cells + 1, {0, 1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11}, {}},
+        // A real shared prefix followed by distinct tails and spare keys.
+        {4 * cells + 3, 3 * cells + 3, {0, 1, 2, 3, 4, 5}, {0, 1, 2, 6, 7, 8}, {0, 1, 2}, true},
+    };
+    bool ok = true;
+    for (const auto& c : cases) {
+        ck(cudaMemcpy(ta, c.map_a, sizeof(c.map_a), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(tb, c.map_b, sizeof(c.map_b), cudaMemcpyHostToDevice));
+        // Leave a different value in B's redundant copy: falling back to two scans must fail
+        // even though both copies of a shared key normally contain identical data.
+        ck(cudaMemcpy(ref_b, b, blocks * s.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice));
+        for (int chunk : c.shared) {
+            const int64_t n = pages * s.idx_dim;
+            ck(cudaMemcpy(ref_b + chunk * n, a + chunk * n, n * sizeof(float), cudaMemcpyDeviceToDevice));
+        }
+        if (c.identical_copies)
+            ck(cudaMemcpy(b, ref_b, blocks * s.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice));
+        for (int t = 0; t < nq; ++t)
+            k::qsa_step_fill(steps.data() + t * k::kStepCount, t < split ? c.pos_a + t : c.pos_b + t - split, s);
+        ck(cudaMemcpy(ds, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMemset(scores, 0xff, nq * blocks * sizeof(float)));
+        ck(cudaMemset(ids, 0xff, nq * cap * sizeof(int32_t)));
+        for (int t = 0; t < nq; ++t) {
+            k::qsa_block_scores(t < split ? a : ref_b, t < split ? dead_a : dead_b, q + t * qi,
+                                ds + t * k::kStepCount, 1, blocks, s, ref + t * blocks, nullptr);
+            k::qsa_block_topk(ref + t * blocks, ds + t * k::kStepCount, 1, blocks, cap, s, ref_ids + t * cap, nullptr);
+        }
+        ck(cudaGraphLaunch(exec, stream));
+        ck(cudaStreamSynchronize(stream));
+        const auto sc = down(scores, nq * blocks), expected = down(ref, nq * blocks);
+        const auto sel = down(ids, nq * cap), expected_ids = down(ref_ids, nq * cap);
+        for (int t = 0; t < nq; ++t) {
+            const int nb = steps[t * k::kStepCount + k::kStepNBid] + 1;
+            const int w = steps[t * k::kStepCount + k::kStepWidth];
+            const bool bad_score = std::memcmp(&sc[t * blocks], &expected[t * blocks], nb * sizeof(float));
+            if (bad_score || std::memcmp(&sel[t * cap], &expected_ids[t * cap], w * sizeof(int32_t))) {
+                std::fprintf(stderr, "FAIL: prefix scan pos=(%d,%d) row=%d: %s differ\n",
+                             c.pos_a, c.pos_b, t, bad_score ? "scores" : "ids");
+                ok = false;
+                break;
+            }
+        }
+    }
+    ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph)); ck(cudaStreamDestroy(stream));
+    for (auto p : {a, b, q, dead_a, dead_b, ref_b, scores, ref}) ck(cudaFree(p));
+    for (auto p : {ta, tb, ds, ids, ref_ids}) ck(cudaFree(p));
+    if (ok) std::puts("PASS: prefix scan scores and ids match per-row calls across graph replays");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool wide = argc == 2 && std::strcmp(argv[1], "--wide64") == 0;
     const bool wide_default = argc == 2 && std::strcmp(argv[1], "--wide-default") == 0;
-    if (argc > 1 && !wide && !wide_default) { std::fprintf(stderr, "usage: qsa_slots_parity [--wide64|--wide-default]\n"); return 2; }
+    const bool prefix_scan = argc == 2 && std::strcmp(argv[1], "--prefix-scan") == 0;
+    if (argc > 1 && !wide && !wide_default && !prefix_scan) {
+        std::fprintf(stderr, "usage: qsa_slots_parity [--wide64|--wide-default|--prefix-scan]\n");
+        return 2;
+    }
 #ifdef _WIN32
     _putenv_s("STRATA_QSA_ATTN_BATCH64", wide ? "1" : "0");
 #else
@@ -255,6 +365,7 @@ int main(int argc, char** argv) {
         std::puts("SKIP: STRATA_SCORES_MULTI=0 (the slots launch is off; the engine keeps the per-row calls)");
         return 77;
     }
+    if (prefix_scan) return check_prefix_scan() ? 0 : 1;
     if (wide || wide_default) {
         std::vector<int64_t> contexts(64, 320);
         for (int m : {8, 24, 64}) {

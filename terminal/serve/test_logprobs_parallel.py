@@ -1,9 +1,8 @@
 """Logprobs with "parallel" (batch slots): python -m unittest serve.test_logprobs_parallel.
 
-The fake engine of serve/test_parallel.py behind the real StrataEngine and Service, writing an LP line after each
-T line when the GEN / BGEN line asks for logprobs.  A typed decision (max_tokens 1) is read on the control lines
-(an admission: BGEN, one T, DONE, BADM 0) and gets its logprobs; longer replies are refused with a 400, since the
-slot's BT lines carry none.
+The fake engine of serve/test_parallel.py behind the real StrataEngine and Service.
+Legacy engines send LP with the admission token. Dynamic engines advertising slot_logprobs
+send it in each BT frame, including when a generated reply spans several windows.
 """
 import json
 import threading
@@ -95,6 +94,15 @@ class LogprobsWithBatchSlots(unittest.TestCase):
         r = self.chat("Is it A or B?", logprobs=False)
         self.assertEqual(r["choices"][0]["message"]["content"], "o")
         self.assertIsNone(r["choices"][0].get("logprobs"))
+
+    def test_dynamic_token_carries_its_own_logprob(self):
+        self.start(2, more=("--dynamic-prefix-cache", "--v2", "--slot-logprobs"))
+        reply = self.chat("More than one", max_tokens=4)
+        entries = self.entries(reply)
+        self.assertEqual([e["logprob"] for e in entries], [-1, -2, -3, -4])
+        self.assertEqual("".join(e["token"] for e in entries), "ok, ")
+        self.assertEqual(entries[-1]["top_logprobs"][0]["token"], "A")
+        self.assertTrue(self.log.read_text().startswith("BGEN "))
 
     def test_longer_replies_are_refused_with_batch_slots(self):
         self.start_lp()

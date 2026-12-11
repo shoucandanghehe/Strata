@@ -86,11 +86,14 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+template<bool pooled = false>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
-                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
+                                             KvHostPools host = {}) {
+    int32_t* const directory = pooled ? host.gpu.directory : m.page_table;
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
-    const int epoch = m.ctl[0] + 1;
+    const int epoch = (int) ((unsigned) m.ctl[0] + 1u);
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
@@ -102,6 +105,26 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
+            if constexpr (pooled) {
+                // Hits are pinned until the attention immediately following this call. Misses
+                // keep logical IDs so the normal copy kernel translates the host address once.
+                const int physical = (int) host.block(b);
+                const int sl = atomicAdd(directory + physical, 0);
+                if (sl >= 0 && m.slot_block[sl] == physical &&
+                    host.gpu.slot_generation[sl] == host.gpu.chunk_generation[physical >> host.chunk_shift]) {
+                    atomicExch(m.slot_stamp + sl, epoch);
+                    atomicExch(m.slot_ref + sl, 1);
+                    atomicExch(m.page_table + b, sl);
+                } else if (sl != -2 && atomicCAS(directory + physical, sl, -2) == sl) {
+                    const int k = atomicAdd(&s_nmiss, 1);
+                    if (k < m.n_slots) m.miss_block[k] = b;
+                    else {
+                        atomicExch(m.ctl + 3, 1);
+                        atomicCAS(directory + physical, -2, -1);
+                    }
+                }
+                continue;
+            }
             const int sl = m.page_table[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
@@ -115,7 +138,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int n = (int) m.n_slots;
+    const int need = pooled && s_nmiss > n ? n : s_nmiss;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -143,11 +167,18 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        const int physical = pooled ? (int) host.block(b) : b;
+        if (k >= placed) { directory[physical] = -1; continue; }
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
-        m.slot_block[sl] = b;
+        if constexpr (pooled) {
+            // A recycled physical block may have a stale reverse entry in a different
+            // slot. Its later eviction must not erase this generation's new mapping.
+            if (old >= 0) atomicCAS(directory + old, sl, -1);
+            host.gpu.slot_generation[sl] = 0;   // published only after all four arrays have landed
+            atomicExch(directory + physical, sl);
+        } else if (old >= 0) m.page_table[old] = -1;
+        m.slot_block[sl] = physical;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
@@ -168,6 +199,12 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
     resolve_body(m, ids, steps, n_q, cap, page_size);
+}
+
+__global__ void __launch_bounds__(RT) resolve_pool_kernel(KvStreamMap m, KvHostPools host,
+                                                          const int32_t* ids, const int32_t* steps,
+                                                          int n_q, int cap, int page_size) {
+    resolve_body<true>(m, ids, steps, n_q, cap, page_size, host);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
@@ -229,6 +266,11 @@ __global__ void copy_kernel(KvStreamMap m, Runs r, KvHostPools host) {
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
+        if (host.gpu.directory) {
+            __syncthreads();
+            if (threadIdx.x == 0)
+                host.gpu.slot_generation[sl] = host.gpu.chunk_generation[b >> host.chunk_shift];
+        }
     }
 }
 
@@ -282,7 +324,17 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    if (host.gpu.directory) {
+        if (n_q > m.n_slots / ((cap + s.page_size - 1) / s.page_size + 1)) {
+            std::fprintf(stderr, "kv_stream: GPU pool selection exceeds the resident window\n");
+            std::exit(1);
+        }
+        // The owner submits resolve, copy and attention in this order on one target
+        // stream. No other lane can observe a slot before the copy completes.
+        resolve_pool_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, host, ids, steps, (int) n_q, (int) cap,
+                                                                 (int) s.page_size);
+    } else
+        resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s), host);
     check("copy");
@@ -303,7 +355,7 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     KvCopyGroups cg{};
     mg.ng = cg.ng = g.ng;
     for (int i = 0; i < g.ng; ++i) {
-        if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
+        if (g.host[i].gpu.directory || g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
             std::fprintf(stderr, "kv_stream_resolve_groups: invalid group %d (ntok=%d, n_slots=%lld)\n", i, g.ntok[i],
                          (long long) g.map[i].n_slots);
             std::exit(1);

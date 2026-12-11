@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 
 namespace strata::program::batch_groups {
 
@@ -34,17 +35,51 @@ inline int wide_batch_rows(bool df2, int spec, int slots, int wide) {
     return df2 ? wide : std::min(std::max(spec, 2 * slots), wide);
 }
 
-/// Limit each slot to proposals the drafter actually generated and to its remaining budgets.
-inline int df2_extra_rows(int spare, int active, int ordinal, int max_drafts, int configured_drafts,
-                          int64_t remaining_output, int64_t remaining_context, int requested_cap) {
-    if (active <= 0) return 0;
-    int want = spare / active + (ordinal < spare % active ? 1 : 0);
-    want = std::min(want, std::min(max_drafts, configured_drafts));
-    want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_output));
-    want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_context));
-    return std::min(want, requested_cap);
+inline int row_share(int spare, int active, int ordinal) {
+    return active > 0 ? spare / active + (ordinal < spare % active ? 1 : 0) : 0;
 }
 
+/// Independent of the split: even a slot awarded every spare row may use only these proposals.
+inline int df2_draft_limit(int max_drafts, int configured_drafts, int64_t remaining_output,
+                           int64_t remaining_context, int requested_cap) {
+    return (int) std::max<int64_t>(0, std::min<int64_t>(
+        {max_drafts, configured_drafts, remaining_output, remaining_context, requested_cap}));
+}
+
+struct Df2Chain {
+    const int32_t* draft;
+    const float* dprob;
+    int limit;
+    int extra = 0;
+    double probability = 1.0;
+};
+
+/// Every selected slot already owns its input row. A draft buys one more output only if the entire
+/// prefix matches. These marginal gains never increase, so only the next draft of each slot competes.
+inline void allocate_df2_rows(std::span<Df2Chain> slots, int window, double confidence,
+                              std::span<const int64_t> eos_ids) {
+    for (auto& s : slots) {
+        s.extra = 0;
+        s.probability = 1.0;
+    }
+    for (int spare = window - (int) slots.size(); spare > 0; --spare) {
+        Df2Chain* best = nullptr;
+        double gain = 0.0;
+        for (auto& s : slots) {
+            if (s.extra >= s.limit) continue;
+            const double p = s.probability * s.dprob[s.extra];
+            if (!(p > 0.0 && p >= confidence)) continue;
+            if (best && (p < gain || (p == gain && s.extra >= best->extra))) continue;
+            // The target emits EOS from the preceding row and never commits the EOS input.
+            if (std::find(eos_ids.begin(), eos_ids.end(), s.draft[s.extra]) != eos_ids.end()) continue;
+            best = &s;
+            gain = p;
+        }
+        if (!best) break;
+        best->probability = gain;
+        ++best->extra;
+    }
+}
 
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
 /// (The floor is where a fixed interval measured best on 2x RTX 3090 with two conversations whose experts do not all

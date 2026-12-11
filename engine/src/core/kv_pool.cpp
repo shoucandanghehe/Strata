@@ -1,5 +1,6 @@
 // src/core/kv_pool.cpp - see include/strata/core/kv_pool.hpp.
 #include "strata/core/kv_pool.hpp"
+#include "strata/core/on_device.hpp"
 
 #include "strata/kernels/kv_q8.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::core {
 
@@ -105,6 +107,84 @@ bool KvPool::init(const ModelGeometry& g, const SessionState& ref, int64_t token
     return true;
 }
 
+struct KvPool::GpuStorage {
+    struct Layer {
+        int8_t *k = nullptr, *v = nullptr;
+        uint16_t *ks = nullptr, *vs = nullptr;
+        strata::kernels::KvStreamMap map;
+        uint64_t* slot_generation = nullptr;
+    };
+    std::vector<Layer> layers;
+    uint64_t* generations = nullptr;
+    uint8_t* arena = nullptr;
+    uint64_t bytes = 0;
+    int device = -1;
+    ~GpuStorage() {
+        const OnDevice on(device);
+        if (arena) cudaFree(arena);
+    }
+};
+
+uint64_t KvPool::gpu_bytes() const { return gpu_ ? gpu_->bytes : 0; }
+
+bool KvPool::init_gpu(const ModelGeometry& g, const SessionState& ref, std::string& error) {
+    if (!sharing() || !active() || !ref.qsa_residency || !tables_.empty() || gpu_ ||
+        map_.n_chunks() + 1 > (INT32_MAX >> kChunkShift)) {
+        error = "GPU KV pool requires an unattached elastic INT8 host pool with int32 block IDs";
+        return false;
+    }
+    auto storage = std::make_shared<GpuStorage>();
+    storage->layers.resize(layers_.size());
+    const int64_t blocks = (map_.n_chunks() + 1) << kChunkShift;
+    const int64_t slots = ref.qsa_states[ref.qsa_primary()].n_slots;
+    const int64_t selection = g.idx_top_k + g.idx_block - 1;
+    if (slots < (selection + page_size_ - 1) / page_size_ + 1) {
+        error = "GPU KV pool: --kv-resident cannot cover one QSA selection";
+        return false;
+    }
+    const uint64_t codes = (uint64_t) slots * page_size_ * g.n_head_kv * g.head_dim;
+    const uint64_t scales = codes / strata::kernels::KV_Q8_GROUP;
+    // Size and carve the same layout. Only the small physical directory is proportional
+    // to host capacity. There is no max-context device index in this arena.
+    auto carve = [&] {
+        uint64_t used = 0;
+        auto take = [&](auto*& p, uint64_t n) {
+            if (storage->arena) p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(storage->arena + used);
+            used = (used + n * sizeof(*p) + 15) & ~uint64_t(15);
+        };
+        take(storage->generations, map_.generations().size());
+        for (auto& l : storage->layers) {
+            take(l.k, codes); take(l.v, codes);
+            take(l.ks, scales); take(l.vs, scales);
+            l.map.n_blocks = blocks;
+            l.map.n_slots = slots;
+            take(l.map.page_table, blocks);
+            take(l.map.slot_block, slots);
+            take(l.map.slot_stamp, slots);
+            take(l.map.slot_ref, slots);
+            take(l.map.miss_block, slots);
+            take(l.map.miss_slot, slots);
+            take(l.map.ctl, strata::kernels::kKvCtlInts);
+            take(l.slot_generation, slots);
+        }
+        return used;
+    };
+    storage->bytes = carve();
+    if (cudaGetDevice(&storage->device) != cudaSuccess ||
+        cudaMalloc((void**) &storage->arena, storage->bytes) != cudaSuccess) {
+        error = "GPU KV pool: cannot allocate the global resident window";
+        return false;
+    }
+    carve();
+    for (const auto& l : storage->layers) strata::kernels::kv_stream_reset(l.map, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        error = "GPU KV pool: directory initialization failed";
+        return false;
+    }
+    gpu_ = std::move(storage);
+    return true;
+}
+
 const KvPool::Table* KvPool::find(const SessionState& ss) const {
     for (const auto& t : tables_) if (t->ss == &ss) return t.get();
     return nullptr;
@@ -116,6 +196,11 @@ const KvPool::Table* KvPool::find(const QsaState& st) const {
 
 bool KvPool::upload(const Table& t) {
     const size_t bytes = (size_t) map_.logical(t.lane) * sizeof(int32_t);
+    // Both generations and chunk translations are graph inputs. Drain previous readers
+    // before overwriting either array; publish them together to non-blocking streams.
+    if (gpu_ && (cudaDeviceSynchronize() != cudaSuccess ||
+                 cudaMemcpy(gpu_->generations, map_.generations().data(), map_.generations().size_bytes(),
+                            cudaMemcpyHostToDevice) != cudaSuccess)) return false;
     if (cudaMemcpy(t.dev, map_.table(t.lane), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
     // A pageable H2D upload can return after staging; non-blocking graph streams must see the new table.
     return !sharing() || cudaDeviceSynchronize() == cudaSuccess;
@@ -136,6 +221,11 @@ bool KvPool::attach(SessionState& ss, std::string& error) {
     }
     for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
         const QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+        if (gpu_ && (!ss.qsa_residency || st.kv_mode != 1 ||
+                     st.n_slots != gpu_->layers[(size_t) j].map.n_slots)) {
+            error = "GPU KV pool: incompatible elastic lane";
+            return false;
+        }
         if (st.kv_mode != 1) continue;
         if (!layers_[(size_t) j].pools.present()) { error = "kv pool: a streamed layer the pool has no K/V for"; return false; }
         if (sharing() && (!st.kv_int8 || st.kv_q4 || st.kv_hybrid)) {
@@ -163,6 +253,15 @@ bool KvPool::attach(SessionState& ss, std::string& error) {
         st.host.chunk_host = map_.table(t->lane);
         st.host.chunk_shift = kChunkShift;
         st.prefix_pool = sharing() ? this : nullptr;
+        if (gpu_) {
+            const auto& l = gpu_->layers[(size_t) j];
+            st.k_q = l.k; st.v_q = l.v;
+            st.k_scale = l.ks; st.v_scale = l.vs;
+            st.host.gpu = {l.map.page_table, l.map.slot_block, l.slot_generation, gpu_->generations};
+            st.map = l.map;
+            st.map.page_table = st.page_table;   // selected logical block -> slot, private until attention
+            st.map.n_blocks = st.n_pages;
+        }
     }
     tables_.push_back(std::move(t));
     return true;
@@ -223,6 +322,13 @@ bool KvPool::can_reserve(const SessionState& ss, int64_t cells, const KvChunkMap
 bool KvPool::share(const Table& t, int64_t cells, const KvChunkMap::Prefix& prefix, int64_t shared_cells) {
     if (!compatible(prefix) || shared_cells < 0 || shared_cells > cells) return false;
     const int64_t need = std::clamp(chunks_for(cells), map_.held(t.lane), map_.logical(t.lane));
+    if (gpu_ && t.ss->qsa_states[t.ss->qsa_primary()].idx_shared_bytes) {
+        const auto count = std::min<int64_t>({shared_cells / chunk_cells(), map_.held(t.lane),
+                                              (int64_t) prefix.chunks().size()});
+        const auto* current = map_.table(t.lane);
+        const int64_t common = std::mismatch(current, current + count, prefix.chunks().begin()).first - current;
+        if (!session_prepare_index_write(*t.ss, common * chunk_cells())) return false;
+    }
     std::vector<KvChunkMap::Copy> copies;
     bool changed = false;
     if (!map_.share(t.lane, prefix, shared_cells / chunk_cells(), need, copies, &changed)) return false;
@@ -255,6 +361,7 @@ bool KvPool::prepare_write(const QsaState& st, int64_t first, int64_t end) {
 
 bool KvPool::prepare_write(const Table& t, int64_t first, int64_t end) {
     if (end <= first) return true;
+    if (gpu_ && !session_prepare_index_write(*t.ss, std::max<int64_t>(first, 0))) return false;
     bool changed = false;
     std::vector<KvChunkMap::Copy> copies;
     if (!map_.prepare_write(t.lane, std::max<int64_t>(first, 0) / chunk_cells(), chunks_for(end), copies, &changed))

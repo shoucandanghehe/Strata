@@ -286,6 +286,70 @@ int main() {
         size_t files = 0;
         for (auto& x : fs::directory_iterator(small.dir())) if (x.path().filename() != ".lock") ++files;
         check(files == 0, "nothing of a refused put is left on the disk");
+        {
+            // The borrower retains block 0, another lane retains block 1
+            // (it rewrote block 0), so only block 2 can be reclaimed.
+            KvChunkMap map;
+            map.init(5);
+            const auto src = map.add_lane(3), active = map.add_lane(3);
+            ConversationCache cache(2 << 20, 2);
+            auto original = img({1, 2, 3, 4, 5, 6}, 5, {1, 2});
+            original.checkpoints.push_back({});
+            original.checkpoints.back().ids = {1, 2, 3, 4};
+            uint8_t backing[] = {10, 20, 30, 40, 50, 60};
+            check(map.reserve(src, 3), "source has three complete chunks");
+            original.kv.resize(2);
+            for (auto& layer : original.kv) {
+                layer.prefix = map.retain(src, 3);
+                layer.k.prepend_shared(layer.prefix, {backing, backing + 2, backing + 4}, 2);
+            }
+            std::vector<KvChunkMap::Copy> copies;
+            check(map.share(active, *original.pool_prefix(), 2, 2, copies) &&
+                  map.prepare_write(active, 0, 1, copies) && map.shrink(src, 0) &&
+                  cache.put(std::move(original)), "park old branch beside another reader");
+            const auto match = cache.best(std::vector<int32_t>{1, 2, 99}, {}, true);
+            auto donor = cache.lease(match.serial);
+            KvChunkMap::Reservation next;
+            check(cache.borrows(match) && donor && !map.share(next, *donor->pool_prefix(), 1, 3, copies),
+                  "the new branch cannot reserve a private suffix while its donor owns the tail");
+            const auto before = cache.bytes();
+            const auto refs = map.references();
+            auto shorten = [&](int64_t need, ConversationSpill& disk) {
+                return cache.spill_tail(match, donor, 2,
+                    [](SavedConversation& out, const SavedConversation& source, int64_t tokens) {
+                        out.live = source.checkpoints.front();
+                        for (const auto& layer : source.kv)
+                            out.kv.emplace_back().prefix = layer.prefix->first(tokens / 2);
+                        return true;
+                    },
+                    [&](const auto*, const auto& releasing) {
+                        return need <= map.free_chunks() + map.reclaimable({}, releasing);
+                    },
+                    [&](const auto& image) { return disk.put(image, id, err); });
+            };
+            auto reader = cache.lease(match.serial);
+            check(!shorten(2, sp) && reader->live.ids.size() == 6 && sp.size() == 0,
+                  "another lease blocks the spill");
+            reader.reset();
+            check(!shorten(3, sp) && !sp.size(), "no write when another lane still owns a required block");
+            check(!shorten(2, small) && cache.find(match.serial) == donor.get() && cache.bytes() == before &&
+                  map.references() == refs && map.free_chunks() == 1,
+                  "failed SSD admission leaves the complete donor, lease and blocks unchanged");
+            check(shorten(2, sp) && cache.size() == 0 && cache.bytes() == 0 && map.free_chunks() == 2 &&
+                  donor->live.ids == std::vector<int32_t>({1, 2}) && donor->live.gdn.front() == 6 &&
+                  map.share(next, *donor->pool_prefix(), 1, 3, copies) && map.free_chunks() == 0,
+                  "a successful spill keeps the checkpoint and admits the detached request");
+            backing[4] = 99; // its private suffix overwrites the former last block
+            map.release(next);
+            donor.reset();
+            const auto old = sp.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7}, {}, true);
+            SavedConversation restored;
+            uint8_t tail = 0;
+            check(old.live && sp.take_serial(old.serial, id, {}, restored, err) && restored.kv.size() == 2 &&
+                  restored.kv.back().k.read(&tail, 4, 1) && tail == 50 && restored.live.gdn.front() == 5 &&
+                  restored.checkpoints.size() == 2 && map.held(active) == 2 && map.references() == 2,
+                  "old branch survives cancellation and suffix reuse, concurrent blocks remain live");
+        }
         small.close();
         // #879: clear() drops every entry and its file, the tier stays open
         check(sp.put(img({30, 31}, 2), id, err) && sp.put(img({40, 41}, 2), id, err) && sp.size() == 2, "two more entries");
@@ -409,6 +473,35 @@ int main() {
             const auto p = conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7, 1}, {}, true);
             check(p.first == 3 && p.second, "a held image's live prefix");
             check(conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7}, {}, false).first == 0, "other steering: none");
+        }
+        {
+            Gate writing;
+            KvChunkMap map;
+            map.init(1);
+            const auto lane = map.add_lane(1);
+            auto first = img({91}, 1);
+            check(map.reserve(lane, 1), "allocate the writer's only block");
+            first.kv.emplace_back().prefix = map.retain(lane, 1);
+            map.shrink(lane, 0);
+            BackgroundWriter<SavedConversation> w([&](const auto& image) -> uint64_t {
+                if (image.live.ids.front() == 92) writing.enter();
+                uint64_t serial = 0;
+                std::string e;
+                return sp.put(image, id, e, &serial) ? serial : 0;
+            });
+            w.push(std::move(first));
+            w.push(img({92}, 2));
+            writing.wait_entered(1);
+            w.push(img({93}, 3));
+            check(!map.free_chunks() && w.take_done().size() == 1, "take only the completed write without waiting");
+            std::vector<int32_t> held;
+            w.for_each_held([&](const auto& image) { held.push_back(image.live.ids.front()); });
+            std::sort(held.begin(), held.end());
+            check(map.free_chunks() == 1 && held == std::vector<int32_t>({92, 93}) && !w.idle(),
+                  "reclaim returns the completed block but preserves queued and in-flight images for read-back");
+            writing.release();
+            w.wait_idle();
+            check(w.take_done().size() == 2, "subsequent completions are each returned once");
         }
         sp.close();
     }

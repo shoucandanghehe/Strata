@@ -27,6 +27,7 @@ from strata_cli.client import Endpoint
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import json, queue, sys, threading, time
+from pathlib import Path
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
@@ -40,6 +41,9 @@ BDONE_MS = " 0.0" if "--zero-bdone-ms" in args else " 1.0"
 SR = "--slotread" in args
 DYN = "--dynamic-prefix-cache" in args
 VISION = "--dynamic-slot-vision" in args
+V2 = "--v2" in args
+blocked = {}
+with_lp = set()
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
 meta = {}            # slot -> [the request's prompt, the tokens it emitted, whether it was read in the slot]
 lines, stop = queue.Queue(), threading.Event()
@@ -56,6 +60,8 @@ print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
       (" slot_read=1" if SR or DYN else "") +
       (" dynamic_kv_slots=1 dynamic_prefix_cache=1" if DYN else "") +
+      (" strata_v2=1" if V2 else "") +
+      (" slot_logprobs=1" if "--slot-logprobs" in args else "") +
       (" dynamic_slot_vision=1" if VISION else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
@@ -85,6 +91,14 @@ def window():        # one batch window: every active slot one token
         log.write("WINDOW " + " ".join(str(b) for b in sorted(active)) + "\n"); log.flush()
     for b in sorted(active):
         left, max_new, produced = active[b]
+        if b in blocked:
+            if not Path(log.name + ".release").exists():
+                continue
+            if blocked[b] and b != min(active):
+                continue
+            event = blocked.pop(b)
+            if event:
+                print(f"{event} {b} 33 0 -1 lane=0 reused=7 prompt_read=26", flush=True)
         if b in nf_slots and produced >= 2:
             nf_slots.discard(b)
             print(f"BDONE {b} {produced} nonfinite{BDONE_MS}", flush=True)
@@ -94,12 +108,14 @@ def window():        # one batch window: every active slot one token
             continue
         t = left.pop(0) if left else 257
         produced += 1
-        print(f"BT {b} {t}", flush=True)
+        lp = f" LP -{produced}.0 65:-1.5" if b in with_lp else ""
+        print(f"BT {b} {t}{lp}", flush=True)
         if b in meta:
             meta[b][1].append(t)
         if t == 257 or produced >= max_new:
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
+            with_lp.discard(b)
             prompt_ids, emitted, in_slot = meta.pop(b, ([], [], False))
             slot_ids[b] = prompt_ids + emitted[:-1]
             reuse = 7 if any(prompt_ids[i:i + len(LONG)] == LONG for i in range(len(prompt_ids))) else 23
@@ -130,6 +146,8 @@ while True:
         continue                              # too late: the read it was for has ended
     if line.startswith("BSTOP "):
         b = int(line.split()[1])
+        if V2:
+            log.write(line + "\n"); log.flush()
         if b in active:
             active[b][1] = 0
             stopped.add(b)
@@ -156,6 +174,8 @@ while True:
             continue
         if log:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}" + (" sr" if "slot_read=1" in f else "") + "\n"); log.flush()
+            if V2:
+                log.write("KEYS " + " ".join(f[3:-1]) + "\n"); log.flush()
             if f[0] in ("GENI", "BGENI"):
                 with open(f[-2], "rb") as image:
                     log.write("IMAGE " + json.dumps([f, image.read().hex()]) + "\n")
@@ -174,8 +194,43 @@ while True:
         iids = [int(x) for x in ids]
         has = slot_ids.get(slot, []) if slot is not None else []
         if DYN and slot is not None:
+            if b"PERMANENT" in pb:
+                print("ERR BGEN: dynamic KV slots require an in-place prompt", flush=True)
+                continue
+            if "--slot-logprobs" in args and " logprobs=" in line:
+                with_lp.add(slot)
             print(f"DONE 0 {len(iids)} 0.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
             print(f"BADM {slot} 1", flush=True)
+            if b"POOLZERO" in pb or b"POOLONE" in pb:
+                n = int(b"POOLONE" in pb)
+                if n:
+                    print(f"BT {slot} 89")
+                print(f"BDONE {slot} {n} pool 0.0 read=3.0", flush=True)
+                continue
+            if V2:
+                print(f"BREBIND {slot} 7 0 -1 lane=1 reused=7 prompt_read=0", flush=True)
+                if b"BLOCK-" in pb:
+                    # Each prompt has its own reply; keep it in flight until the test releases the window.
+                    letter = pb.split(b"BLOCK-")[1][:1]
+                    toks = [letter[0], 257]
+                    blocked[slot] = {b"A": "BREBIND", b"B": "BRESUME"}.get(letter)
+                    if letter == b"A":
+                        print(f"BPARK {slot} 33 0 -1", flush=True)
+                    elif letter == b"B":
+                        print(f"BPAUSE {slot} 33 0 -1", flush=True)
+                    elif letter == b"X":
+                        for t in b"cut!":
+                            print(f"BT {slot} {t}", flush=True)
+                    else:
+                        for waiting, event in blocked.items():
+                            if event == "BRESUME":
+                                print(f"BRESUME {waiting} 33 0 -1 lane=0 reused=7 prompt_read=26", flush=True)
+                                blocked[waiting] = None
+                        print(f"BPROGRESS {slot} 44 reused=7 prompt_read=37 read_ms=20", flush=True)
+                if b"STALE" in pb:
+                    print("BRESUME 0 7 0 -1 lane=1")
+                    print("BT 0 88")
+                    print("BDONE 0 1 length 0.0", flush=True)
             active[slot] = [toks, max_new, 0]
             meta[slot] = [iids, [], True]
             continue
@@ -613,17 +668,21 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
 
 
+def fake_process(script):
+    real = server.subprocess.Popen
+    return mock.patch.object(server.subprocess, "Popen",
+                             lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw))
+
+
 class FakeEngineCase(unittest.TestCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False, says_groups=0,
               more=(), stage_plan=False, batch_sample=False, stage_sample=False):
-        import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
         self.log = Path(self.tmp.name) / "requests.log"
-        real = server.subprocess.Popen
         extra = ["--batch", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
         extra += ["--fail-window"] if fail else []
@@ -633,8 +692,7 @@ class FakeEngineCase(unittest.TestCase):
         extra += ["--fake-batch-sample"] if batch_sample else []
         extra += ["--fake-stage-sample"] if stage_sample else []
         extra += list(more)
-        with mock.patch.object(server.subprocess, "Popen",
-                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+        with fake_process(script):
             self.engine = StrataEngine("strata", extra, log=str(Path(self.tmp.name) / "engine.log") if stage_plan else None)
         tok = ByteTokenizer()
         self.svc = Service(self.engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
@@ -773,6 +831,132 @@ class DynamicVision(FakeEngineCase):
         self.assertNotIn("priority=1", cmd)
         self.assertEqual(payload, "61")
         self.assertFalse(Path(cmd[-2]).exists())
+
+
+class DynamicClients(FakeEngineCase):
+    def start_dynamic(self):
+        self.start(2, more=("--dynamic-prefix-cache", "--v2"))
+        self.engine._model_eos_ids = {257}
+        self.release = Path(str(self.log) + ".release")
+
+    def test_more_clients_than_lanes_keep_their_own_progress_and_reply(self):
+        from serve.test_stream_ownership import wait_until
+        from serve.test_kv_pool import post
+        self.start_dynamic()
+        self.engine._next_client = 2**31 - 1
+        with ThreadPoolExecutor(3) as pool:
+            try:
+                a = pool.submit(self.chat, "BLOCK-A")
+                self.assertTrue(wait_until(lambda: any(r["state"] == "parked" for r in
+                                                       self.get("/metrics")["live"]["logical_requests"])))
+                b = pool.submit(self.chat, "BLOCK-B")
+                self.assertTrue(wait_until(lambda: any(r["state"] == "paused" for r in
+                                                       self.get("/metrics")["live"]["logical_requests"])))
+                c = pool.submit(post, self.base, "/v1/chat/completions",
+                                {"messages": [{"role": "user", "content": "BLOCK-C" + "z" * 256}],
+                                 "stream": True, "return_progress": True, "reasoning_effort": "none"})
+                self.assertTrue(wait_until(lambda: self.get("/metrics")["live"]["prompt_read"] == 44))
+                live = self.get("/metrics")["live"]
+                rows = live["logical_requests"]
+                self.assertEqual((live["parallel"], live["running"], len(live["slots"])), (2, 3, 2))
+                self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 2)
+                self.assertEqual([(r["client"], r["state"], r["lane"]) for r in rows],
+                                 [(2**31 - 1, "parked", None), (0, "reading", 0), (1, "reading", 1)])
+                self.assertEqual(len({r["request_id"] for r in rows}), 3)
+                self.assertEqual(live["slots"][1]["request_id"], rows[2]["request_id"])
+                self.assertEqual((rows[2]["reused"], rows[2]["prompt_read"], live["prefill_tok_s_mean"]), (7, 37, 1850))
+            finally:
+                self.release.touch()
+            self.assertEqual([x.result()["choices"][0]["message"]["content"] for x in (a, b)], ["A", "B"])
+            status, _, stream = c.result()
+            self.assertEqual(status, 200)
+            chunks = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: {")]
+            self.assertEqual([x["prompt_progress"] for x in chunks if "prompt_progress" in x],
+                             [{"processed": 44, "total": rows[2]["prompt_tokens"], "cache": 7, "time_ms": 20}])
+            self.assertEqual("".join(x["choices"][0]["delta"].get("content", "") for x in chunks), "C")
+        self.assertEqual(self.get("/metrics")["live"]["logical_requests"], [])
+        self.assertEqual(self.engine.slot_held, [[], []])
+        self.assertEqual(self.engine.slot_prompt, [[], []])
+
+    def test_legacy_permanent_rejection_is_not_a_busy_slot(self):
+        self.start(2, more=("--dynamic-prefix-cache",))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.chat("PERMANENT")
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("dynamic KV slots require an in-place prompt", caught.exception.read().decode())
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+        self.assertEqual(self.get("/metrics")["live"]["logical_requests"], [])
+
+    def test_pool_before_and_after_first_token(self):
+        self.start_dynamic()
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.chat("POOLZERO")
+        self.assertEqual((caught.exception.code, caught.exception.headers.get("Retry-After")), (503, "10"))
+        self.assertEqual(json.loads(caught.exception.read())["error"]["code"], "kv_pool_full")
+        reply = self.chat("POOLONE", experimental_speed_projection=False, strata_prefix={"tokens": 7})
+        self.assertEqual((reply["choices"][0]["message"]["content"], reply["choices"][0]["finish_reason"],
+                          reply["truncated"]), ("Y", "length", True))
+        keys = self.log.read_text().splitlines()[-1].split()
+        self.assertTrue({"slot_read=1", "pin=7", "cvec=0"} <= set(keys), keys)
+
+    def test_cancelled_client_holds_exclusive_work_until_bdone(self):
+        from serve.test_stream_ownership import wait_until
+        self.start_dynamic()
+        try:
+            self.assertEqual(self.chat("BLOCK-X", stop="!")["choices"][0]["message"]["content"], "cut")
+            self.assertTrue(wait_until(lambda: "BSTOP 0" in self.log.read_text().splitlines()))
+            self.svc.queue_timeout_s = 0.12
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.chat("decision", max_tokens=1, logprobs=True)
+            self.assertEqual(caught.exception.code, 429)
+            self.assertEqual(json.loads(caught.exception.read())["error"]["code"], "queue_wait_timeout")
+        finally:
+            self.release.touch()
+            self.svc.queue_timeout_s = None
+        self.assertTrue(wait_until(lambda: not self.get("/metrics")["live"]["logical_requests"]))
+        self.assertEqual(self.chat("STALE")["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(self.engine.stale_frames, 3)
+        self.assertEqual(self.chat("decision", max_tokens=1, logprobs=True)["choices"][0]["message"]["content"], "o")
+        self.assertIn("GEN None", self.log.read_text())
+
+    def test_http_disconnect_stops_only_the_quiet_client(self):
+        from serve.test_stream_ownership import wait_until
+        self.start_dynamic()
+        self.engine._next_client = 12345
+        body = {"messages": [{"role": "user", "content": "BLOCK-C" + "z" * 256}],
+                "stream": True, "return_progress": True, "reasoning_effort": "none"}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as response:
+                self.assertTrue(any(b'"prompt_progress"' in line for line in response))
+            self.assertTrue(wait_until(lambda: "BSTOP 12345" in self.log.read_text().splitlines(), timeout=5))
+            self.assertEqual(self.chat("another request")["choices"][0]["message"]["content"], "ok, done.")
+        finally:
+            self.release.touch()
+        self.assertTrue(wait_until(lambda: not self.get("/metrics")["live"]["logical_requests"]))
+
+    def test_restart_wakes_all_clients_and_reuses_ids_only_on_new_pipe(self):
+        from serve.test_stream_ownership import wait_until
+        self.start_dynamic()
+        with ThreadPoolExecutor(3) as pool:
+            pending = [pool.submit(self.chat, "BLOCK-" + x) for x in "ABC"]
+            try:
+                self.assertTrue(wait_until(lambda: len([r for r in self.get("/metrics")["live"]["logical_requests"]
+                                                        if r["position"] is not None]) == 3))
+                self.engine.proc.kill()
+                self.engine.proc.wait(timeout=5)
+                with fake_process(Path(self.tmp.name) / "fake_strata.py"):
+                    self.engine.restart(tries=1)
+                self.assertEqual(self.chat("fresh")["choices"][0]["message"]["content"], "ok, done.")
+                for result in pending:
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        result.result(timeout=5)
+                    self.assertEqual(caught.exception.code, 503)
+                    caught.exception.close()
+            finally:
+                self.release.touch()
+        self.assertEqual(self.get("/metrics")["live"]["logical_requests"], [])
 
 
 class BatchLegAccounting(FakeEngineCase):

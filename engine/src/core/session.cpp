@@ -1,5 +1,8 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#if !defined(STRATA_USE_SYCL)
+#include "strata/core/kv_pool.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -310,7 +313,8 @@ void session_release(SessionState& s) {
     }
 }
 
-bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy) {
+static bool map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy,
+                    const SessionState* donor = nullptr, int64_t share = 0) {
     if (vram_busy) *vram_busy = false;
     if (!s.qsa_residency) return true;
     auto& r = *s.qsa_residency;
@@ -329,8 +333,10 @@ bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* v
     const int64_t old = r.index_chunks;
     if (target <= old) return true;
 
-    uint64_t additional_bytes = (uint64_t) (target - old) * gran * (uint64_t) s.qsa_alloc;
-    if (old == 0)
+    const bool pooled = s.qsa_states[s.qsa_primary()].host.gpu.directory != nullptr;
+    const int64_t fresh = old + share; // aliasing is only used on an empty lane
+    uint64_t additional_bytes = (uint64_t) (target - fresh) * gran * (uint64_t) s.qsa_alloc;
+    if (old == 0 && !pooled)
         for (int64_t j = 0; j < s.qsa_alloc; ++j)
             additional_bytes += (uint64_t) r.layers[j].window.chunks() * gran;
     size_t free_bytes = 0, total_bytes = 0;
@@ -349,7 +355,7 @@ bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* v
         for (int64_t j = 0; j < s.qsa_alloc; ++j) {
             auto& layer = r.layers[j];
             if (!qsa_unmap_range(layer.index, old, target)) ok = false;
-            if (old == 0 && !qsa_unmap_range(layer.window, 0, layer.window.chunks())) ok = false;
+            if (old == 0 && !pooled && !qsa_unmap_range(layer.window, 0, layer.window.chunks())) ok = false;
         }
         if (!ok) {
             r.poisoned = true;
@@ -358,10 +364,20 @@ bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* v
         return false;
     };
     const auto allocate = [] { return VmmChunk{0}; };
+    if (share && cudaDeviceSynchronize() != cudaSuccess) {
+        error = "GPU KV pool: could not synchronize the shared index donor";
+        return false;
+    }
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         auto& layer = r.layers[j];
-        if ((old == 0 && !layer.window.map_range(0, layer.window.chunks(), allocate)) ||
-            !layer.index.map_range(old, target, allocate)) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (share && !layer.index.alias_prefix(donor->qsa_residency->layers[j].index, share)) {
+            error = "GPU KV pool: could not retain the completed index prefix";
+            return rollback();
+        }
+#endif
+        if ((old == 0 && !pooled && !layer.window.map_range(0, layer.window.chunks(), allocate)) ||
+            !layer.index.map_range(fresh, target, allocate)) {
             error = "elastic QSA: could not map CUDA device memory";
             return rollback();
         }
@@ -370,10 +386,10 @@ bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* v
     cudaError_t zero = cudaSuccess;
     for (int64_t j = 0; j < s.qsa_alloc && zero == cudaSuccess; ++j) {
         auto& layer = r.layers[j];
-        if (old == 0)
+        if (old == 0 && !pooled)
             zero = cudaMemsetAsync(layer.window.base(), 0, (size_t) layer.window.chunks() * gran, nullptr);
         if (zero == cudaSuccess)
-            zero = cudaMemsetAsync(layer.index.base() + (uint64_t) old * gran, 0, (size_t) (target - old) * gran, nullptr);
+            zero = cudaMemsetAsync(layer.index.base() + (uint64_t) fresh * gran, 0, (size_t) (target - fresh) * gran, nullptr);
     }
     const cudaError_t sync = cudaStreamSynchronize(nullptr);
     if (sync != cudaSuccess) {
@@ -386,8 +402,88 @@ bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* v
         error = std::string("elastic QSA: CUDA initialization: ") + cudaGetErrorString(zero);
         return rollback();
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    // Install read-only permissions on both virtual addresses. On failure undo only
+    // this extension of the donor's protection, never a live earlier alias.
+    if (share) {
+        const int64_t prior = (int64_t) (donor->qsa_states[donor->qsa_primary()].idx_shared_bytes / gran);
+        auto* layers = donor->qsa_residency->layers.get();
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            if (layers[j].index.protect(prior, share, true)) continue;
+            for (int64_t k = 0; k <= j; ++k) {
+                if (!layers[k].index.protect(prior, share, false)) {
+                    std::fprintf(stderr, "strata: CUDA could not restore donor index permissions\n");
+                    std::abort();
+                }
+            }
+            error = "GPU KV pool: cannot protect the donor index";
+            return rollback();
+        }
+    }
+#endif
     r.index_chunks = target;
+    if (share) {
+        const size_t bytes = (size_t) share * gran;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            auto& src = donor->qsa_states[donor->qsa_ord0 + j];
+            src.idx_shared_bytes = std::max(src.idx_shared_bytes, bytes);
+            s.qsa_states[s.qsa_ord0 + j].idx_shared_bytes = bytes;
+        }
+    }
     return true;
+}
+
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy) {
+    return map_qsa(s, cells, error, vram_busy);
+}
+
+#if !defined(STRATA_USE_SYCL)
+bool KvPool::map_request(SessionState& ss, const Reservation& request, int64_t cells, std::string& error, bool* busy) {
+    if (!gpu_ || ss.qsa_residency->index_chunks != 0 || cells <= 0)
+        return session_map_qsa(ss, cells, error, busy);
+    const auto& r = *ss.qsa_residency;
+    const auto pending = map_.chunks(request);
+    const SessionState* donor = nullptr;
+    int64_t share = 0;
+    for (const auto& t : tables_) {
+        const int64_t limit = std::min<int64_t>({(int64_t) pending.size(), map_.held(t->lane), cells / chunk_cells()});
+        if (!limit || t->ss == &ss) continue;
+        const auto& source = *t->ss->qsa_residency;
+        if (source.poisoned || !source.index_chunks) continue;
+        // A common physical chunk has two live owners; it cannot be recycled, and
+        // only completed chunks can have more than one owner. Never alias a spare.
+        const auto common = std::mismatch(pending.begin(), pending.begin() + limit, map_.table(t->lane)).first
+                            - pending.begin();
+        const int64_t pages = (int64_t) ((common * chunk_cells() / r.index_block) * r.index_row_bytes / r.granularity);
+        if (pages > share && pages < source.index_chunks) {
+            donor = t->ss;
+            share = pages;
+        }
+    }
+    return map_qsa(ss, cells, error, busy, donor, share);
+}
+#endif
+
+bool session_prepare_index_write(const SessionState& ss, int64_t first) {
+    if (!ss.qsa_residency) return true;
+    const auto& r = *ss.qsa_residency;
+    const size_t shared = ss.qsa_states[ss.qsa_primary()].idx_shared_bytes;
+    const size_t start = (size_t) (first / r.index_block) * r.index_row_bytes;
+    if (start >= shared) return true;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // Rewinding makes the whole suffix writable, including the moving spare. Shrink
+    // the protected prefix only after every layer has its own copy of that page.
+    for (size_t end = shared; end > start; end -= r.granularity) {
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+            if (!r.layers[j].index.make_private((int64_t) (end / r.granularity) - 1)) return false;
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+            ss.qsa_states[ss.qsa_ord0 + j].idx_shared_bytes = end - r.granularity;
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool session_unmap_qsa(SessionState& s, std::string& error) {
@@ -400,8 +496,10 @@ bool session_unmap_qsa(SessionState& s, std::string& error) {
         error = std::string("elastic QSA: CUDA synchronization before release: ") + cudaGetErrorString(idle);
         return false;
     }
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        strata::kernels::kv_stream_reset(s.qsa_states[s.qsa_ord0 + j].map, nullptr);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        auto& q = s.qsa_states[s.qsa_ord0 + j];
+        if (!q.host.gpu.directory) strata::kernels::kv_stream_reset(q.map, nullptr);
+    }
     const cudaError_t sync = cudaStreamSynchronize(nullptr);
     if (sync != cudaSuccess) {
         r.poisoned = true;
@@ -414,6 +512,7 @@ bool session_unmap_qsa(SessionState& s, std::string& error) {
         auto& layer = r.layers[j];
         if (!qsa_unmap_range(layer.index, 0, layer.index.chunks())) ok = false;
         if (!qsa_unmap_range(layer.window, 0, layer.window.chunks())) ok = false;
+        s.qsa_states[s.qsa_ord0 + j].idx_shared_bytes = 0;
     }
     r.index_chunks = 0;
     r.poisoned = !ok;

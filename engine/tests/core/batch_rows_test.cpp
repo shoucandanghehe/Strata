@@ -45,6 +45,27 @@ int main() {
         check(run(rows, pos, 8, 4, 8, 1, true) != nullptr, "a group past the hand-off's end");
         check(run(rows, pos, 8, 4, 8, 1, false) == nullptr, "no hand-off: the base does not bound the rows");
     }
+    // V2 can update both graphs of a shape for new slots. The exact-layout cache must never
+    // replay a graph for those slots, even with the same ordered run lengths.
+    {
+        using strata::core::batch_graph_key;
+        const int rows[] = {0, 0, 1};
+        const int swapped[] = {1, 1, 0};
+        const int other[] = {4, 4, 7};
+        const int resized[] = {0, 1, 1};
+        const int plain[] = {0, 1, 2};
+        const auto shape = batch_graph_key(rows, 3, 0, false, true);
+        check(shape == batch_graph_key(swapped, 3, 0, false, true), "same shape after swapping slots");
+        check(shape == batch_graph_key(other, 3, 0, false, true), "same shape on a different set of slots");
+        check(shape != batch_graph_key(resized, 3, 0, false, true), "moving a run boundary changes shape");
+        check(shape != batch_graph_key(plain, 3, 0, false, true), "one row per slot has a separate shape");
+        check(shape != batch_graph_key(rows, 2, 0, false, true), "shorter window changes shape");
+        check(shape != batch_graph_key(rows, 3, 4, false, true), "different hand-off rows");
+        check(shape != batch_graph_key(rows, 3, 0, true, true), "different doorbell variant");
+        const auto exact = batch_graph_key(rows, 3, 0, false, false);
+        check(exact != batch_graph_key(swapped, 3, 0, false, false), "exact cache preserves slot order");
+        check(exact != batch_graph_key(other, 3, 0, false, false), "exact cache preserves slot identity");
+    }
     // refused layouts
     {
         const int rows[] = {0, 1, 0};

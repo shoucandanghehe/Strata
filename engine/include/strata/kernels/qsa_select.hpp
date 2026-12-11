@@ -57,6 +57,12 @@ struct QsaScoreGroups {
     int first[kScoreMaxGroups] = {};
     int ntok[kScoreMaxGroups] = {};
     int ng = 0;
+
+    // Two slots attached to the same prefix pool: stable device tables, not a capture-time
+    // prefix length. A chunk spans 1 << chunk_shift indexer blocks; n_chunks is the trash id.
+    const int32_t* chunk[2] = {};
+    int chunk_shift = 0;
+    int32_t n_chunks = 0;
 };
 static_assert(sizeof(QsaScoreGroups) <= 2048, "sm_86 4KB kernel param limit");
 

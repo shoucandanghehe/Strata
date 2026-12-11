@@ -92,6 +92,9 @@ public:
     int64_t n_chunks() const;
     int32_t trash() const { return (int32_t) n_chunks(); }
     uint64_t version() const;
+    // One entry per physical chunk plus the permanently unbacked trash chunk. Only a fresh
+    // allocation changes its generation; sharing and transferring an owner preserve it.
+    std::span<const uint64_t> generations() const { return storage_->generation; }
 
 private:
     struct LaneData {
@@ -100,6 +103,7 @@ private:
     };
     struct Storage {
         std::vector<int64_t> refs;
+        std::vector<uint64_t> generation;
         std::vector<int32_t> free;
         uint64_t version = 0;
         int32_t take();
@@ -108,6 +112,7 @@ private:
     struct SharePlan {
         std::vector<int64_t> refs;
         std::vector<int32_t> free, table;
+        std::vector<int32_t> allocated;
         std::vector<Copy> copies;
     };
     bool share_fits(const Prefix& prefix, int64_t count, int64_t need, int64_t logical) const;
