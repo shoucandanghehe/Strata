@@ -290,6 +290,90 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     }
 }
 #if !defined(__HIPCC__)
+// Two adjacent scalar threads per lane. The two partials follow the original xor 16,8,4,2
+// tree independently; adding the pair is xor 1. Each warp repeats the eight-way reduction
+// so the row needs only one barrier per sum (dot and norm use separate scratch).
+__device__ __forceinline__ float gr_pair_sum(float2 p, float* part) {
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        p.x += __shfl_xor_sync(0xffffffffu, p.x, o);
+        p.y += __shfl_xor_sync(0xffffffffu, p.y, o);
+    }
+    if ((threadIdx.x & 15) == 0) part[threadIdx.x >> 4] = p.x + p.y;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    return __shfl_sync(0xffffffffu, warp_sum(lane < 8 ? part[lane] : 0.0f), 0);
+}
+
+// BF16-only HC write. Keep the residual in registers in reduction order, with vector
+// loads/stores and no transpose through shared memory. MODE: -1 plain, 0 project, 1 add.
+template <int MODE>
+__global__ void __launch_bounds__(128) gr_write_pair_kernel(
+    float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
+    const float* __restrict__ v_l, const float* __restrict__ s_l, const int* __restrict__ on,
+    const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16, int64_t ldx) {
+    __shared__ float dot_part[8], ss_part[8];
+    const int64_t row = blockIdx.x, t = row / HC;
+    const int c = row % HC;
+    float2* r = reinterpret_cast<float2*>(R + row * N);
+    const float2* b = reinterpret_cast<const float2*>(bo + t * N);
+    const float2* weight = reinterpret_cast<const float2*>(w + c * N);
+    auto* out = reinterpret_cast<uint32_t*>(xn16 + t * ldx + c * N);
+    const float sc = 2.0f * sigm(inj[row] / (float) HC);
+    const float s = MODE < 0 ? 0.0f : *s_l;
+    const bool steer = MODE >= 0 && *on != 0 && s != 0.0f;
+    float2 x[GRW_PER], v[GRW_PER];
+    float2 dot = {};
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int i = threadIdx.x + k * 128;
+        const float2 rv = r[i], bv = b[i];
+        x[k] = make_float2(fmaf(bv.x, sc, rv.x), fmaf(bv.y, sc, rv.y));
+        if (steer) {
+            v[k] = reinterpret_cast<const float2*>(v_l)[i];
+            if constexpr (MODE == 0) {
+                dot.x = fmaf(x[k].x, v[k].x, dot.x);
+                dot.y = fmaf(x[k].y, v[k].y, dot.y);
+            } else {
+                x[k].x += v[k].x;
+                x[k].y += v[k].y;
+            }
+        }
+    }
+    const float scale = steer && MODE == 0 ? gr_pair_sum(dot, dot_part) * s : 0.0f;
+    float2 ss = {};
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        if (steer && MODE == 0) {
+            x[k].x = fmaf(-scale, v[k].x, x[k].x);
+            x[k].y = fmaf(-scale, v[k].y, x[k].y);
+        }
+        r[threadIdx.x + k * 128] = x[k];
+        ss.x += x[k].x * x[k].x;
+        ss.y += x[k].y * x[k].y;
+    }
+    const float rs = rsqrtf(gr_pair_sum(ss, ss_part) / (float) N + eps);
+    if (threadIdx.x == 0) rs_out[row] = rs;
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int i = threadIdx.x + k * 128;
+        const float2 wt = weight[i];
+        const float y0 = x[k].x * rs * wt.x, y1 = x[k].y * rs * wt.y;
+        out[i] = (uint32_t) bf(y0) | ((uint32_t) bf(y1) << 16);
+    }
+}
+
+bool gr_write_pair_ok(const float* R, const float* bo, const float* w, const float* v_l, int64_t inj_ld,
+                      const uint16_t* xn16, const uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_PF_HC_WRITE_PAIR");
+        return e && e[0] == '1';
+    }();
+    return enabled && N == 2048 && HC == 4 && inj_ld == HC && !xn16_lo && !f16img && (ldx & 1) == 0 &&
+           (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w | (uintptr_t) v_l) & 7u) == 0 &&
+           ((uintptr_t) xn16 & 3u) == 0;
+}
+
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT): 1-block-per-token deterministic HC write + next norm.
 // - Reads bo ONCE (instead of HC=4x) when FUSE_COMBINE=false.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
@@ -3639,6 +3723,12 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
             return;
         }
     }
+    if (gr_write_pair_ok(R, bo, w_norm_next, nullptr, inj_ld, xn16, xn16_lo, eff_ldx, f16img)) {
+        gr_write_pair_kernel<-1><<<(unsigned) (T * HC), 128, 0, (cudaStream_t) stream>>>(
+            R, bo, inj, nullptr, nullptr, nullptr, w_norm_next, eps, rs, xn16, eff_ldx);
+        check("gr_write_pair");
+        return;
+    }
 #endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo, eff_ldx,
@@ -3715,6 +3805,19 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+#if !defined(__HIPCC__)
+    const int64_t eff_ldx = ldx > 0 ? ldx : D;
+    if (gr_write_pair_ok(R, bo, w_norm_next, v_l, inj_ld, xn16, xn16_lo, eff_ldx, f16img)) {
+        if (mode == 0)
+            gr_write_pair_kernel<0><<<(unsigned) (T * HC), 128, 0, (cudaStream_t) stream>>>(
+                R, bo, inj, v_l, s_l, on, w_norm_next, eps, rs, xn16, eff_ldx);
+        else
+            gr_write_pair_kernel<1><<<(unsigned) (T * HC), 128, 0, (cudaStream_t) stream>>>(
+                R, bo, inj, v_l, s_l, on, w_norm_next, eps, rs, xn16, eff_ldx);
+        check("gr_write_cvec_pair");
+        return;
+    }
+#endif
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");

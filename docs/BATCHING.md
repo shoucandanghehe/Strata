@@ -256,6 +256,11 @@ while the GPU processes the current chunk. It checks the tokens and their two pr
 A new request or a shorter checkpoint cut can still change the next chunk. On Linux, set
 `STRATA_PLE_MMAP_THREADS=8` to try parallel page hints and reads on a mapped BF16 table.
 This applies to batches of at least 1,024 tokens. Both settings are off by default.
+With `STRATA_PLE_COPY_STREAM=1`, a prepared batch in pinned memory starts uploading while the
+GPU works on the first layer. The next layer waits for the upload before using the rows.
+
+V3 skips DFlash2 projections for whole prompt chunks that the rest of the prompt will overwrite
+in the draft ring before the first draft. The target model still processes every new token.
 
 Dynamic slots hand completed checkpoints to the RAM cache. Follow-up requests share the read-only
 recurrent state and keep their own turn history. If a V3 request needs more GPU memory for its
@@ -271,6 +276,17 @@ On a compute capability 8.6 GPU with the Qwen4 35B engine, `STRATA_PF_FUSED_NT=2
 signed IQ down projections. IQ2 gate/up uses smaller thread blocks so two can run together.
 For IQ3 gate/up with IQ3 or IQ2_S down, larger blocks overlap unpacking with matrix products.
 The kernels use the same resident expert weights as decoding.
+`STRATA_PF_FUSED_IQ_FAST=1` adds a smaller sign table and more efficient weight loads on
+IQ3_S and IQ2_S. It requires `STRATA_PF_FUSED_NT=256`.
+
+For CUDA prefill on this model, `STRATA_QSA_IMMA_G8=2` runs two independent queries per
+thread block in INT8 attention. Each warp uses all eight query heads per KV head. Values
+1 and 4 change the number of queries per block. `STRATA_PF_HC_WRITE_PAIR=1` writes pairs
+of residual values together and keeps the original summation order.
+
+`STRATA_PF_DENSE_SLICE=1` limits each dense weight buffer to 16 MiB. This splits the widest
+Qwen4 projections into two calls. The math uses the same precision, but cuBLAS can sum the
+products in a different order and change the generated text.
 
 On Ampere or newer CUDA cards, `STRATA_PF_WMMA_IQ1M=1` groups the Qwen4 IQ1_M gate/up and
 IQ2_XXS down experts for FP16 matrix products. This changes the order of floating-point sums

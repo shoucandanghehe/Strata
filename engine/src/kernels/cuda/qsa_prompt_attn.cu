@@ -1527,6 +1527,8 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 #endif
 }
 
+#include "qsa_prompt_attn_i8_g8.cuh"
+
 [[maybe_unused]] __device__ __forceinline__ float rcp_exact_v3(float d) {
 #if STRATA_PA_SM80
     // 2-step Newton-Raphson from rcp.approx.ftz.f32: <=0.5 ULP exact for normal d >= 1 without div.rn reg spike.
@@ -3504,7 +3506,20 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
             g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);   // 2: the default (on where the kernel can run)
         }
-        if (!turing && (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026())))) return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (!turing && (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026())))) {
+#if !defined(__HIPCC__)
+            if constexpr (G == 8) {
+                // Number of neighbouring queries (one warp each) to schedule together for L1 reuse.
+                static const int warps = [] {
+                    const char* e = std::getenv("STRATA_QSA_IMMA_G8");
+                    return e ? std::atoi(e) : 0;
+                }();
+                if ((warps == 1 || warps == 2 || warps == 4) && s.page_size > 0 && (s.page_size & (s.page_size - 1)) == 0)
+                    return launch_i8v3_g8(q, pools, ids, steps, cap, s, attn, n_q, st, warps);
+            }
+#endif
+            return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
+        }
         return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;

@@ -21395,9 +21395,14 @@ int main(int argc, char** argv) {
                                 tokens.push_back(sl.x);
                                 tokens.insert(tokens.end(), sl.rd.begin() + sl.rd_at, sl.rd.begin() + sl.rd_at + supplied - 1);
                                 auto& draft = *slot_df2[b];
-                                auto taps = [&](const float* rows, int64_t count, int64_t pos, std::string& why) {
-                                    return draft.context(rows, count, pos, why);
-                                };
+                                // V3 starts a new draft epoch on admission, including prefix hits. No draft
+                                // reads this chunk if the remaining prompt will overwrite the entire ring.
+                                decltype(sp.on_taps) taps;
+                                if (!v3 || remaining < strata::core::Dflash2Drafter::kRing) {
+                                    taps = [&](const float* rows, int64_t count, int64_t pos, std::string& why) {
+                                        return draft.context(rows, count, pos, why);
+                                    };
+                                }
                                 // The lane's initial reset or commit may be on the verifier stream.
                                 const auto ready = cudaStreamSynchronize((cudaStream_t) ver.stream());
                                 if (ready != cudaSuccess) {

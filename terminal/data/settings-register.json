@@ -50904,6 +50904,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_DENSE_SLICE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 2005,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:287"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Use 16 MiB of scratch per dense weight buffer on Qwen4. The order of floating-point sums can change.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_DM16",
    "backends": [
     "cuda-hip"
@@ -51490,6 +51520,36 @@
    "status": "rollback",
    "owner": "prefill",
    "note": "[OWN-4A 11-10] IQ2_XXS / IQ2_XS gate/up (the IQ3_XXS pack, the IQ2_XS sets) on the fused prompt kernels: default ON on gfx12 under Linux (0.2.15, owner 11-10); =0 keeps those layers on MMQ (two releases); Windows gfx12: opt-in via STRATA_PF_FUSED=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_FUSED_IQ_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3827,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:279"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Use compact sign tables and cooperative IQ2_S / IQ3_S loads for Qwen4 with 256-thread mode on sm_86.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52518,6 +52578,36 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "Places the HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE prompt region (~63 KiB/tok less, claimed bit-exact): 1 on, 0 off. Unset: off unless a CUDA card of compute capability 8.0+ takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_HC_WRITE_PAIR",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 369,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:284"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Pair adjacent residual updates for Qwen4 prompt normalization, including control vectors.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64159,6 +64249,36 @@
    "status": "rollback",
    "owner": "prefill",
    "note": "[reviewed] STRATA_QSA_FUSE_NR default on; exact fusion with parity test. [notes-strix-pf.md:10]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_IMMA_G8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 3514,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:282"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Schedule 1, 2 or 4 queries per block for INT8 prompt attention with eight query heads per KV head.",
    "retire_after": "",
    "retired_in": ""
   },
