@@ -838,8 +838,12 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
             const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
             const uint32_t x = g[i0 | ((qh << (8 - 2 * l)) & 256)], y = g[i1 | ((qh << (7 - 2 * l)) & 256)];
             const uint32_t signs = (w[2] >> (8 * l)) & 255;
-            if constexpr (IQ_FAST) signed8n(x, y, signs, masks, q[2 * l], q[2 * l + 1]);
-            else if (sgn) signed8t(x, y, sgn[signs], q[2 * l], q[2 * l + 1]);
+            if constexpr (IQ_FAST) {
+                // All IQ3_S magnitudes are odd: x ^ 0xfe is -x in a byte.
+                const auto* neg = reinterpret_cast<const uint32_t*>(masks);
+                q[2 * l] = x ^ neg[signs & 15];
+                q[2 * l + 1] = y ^ neg[signs >> 4];
+            } else if (sgn) signed8t(x, y, sgn[signs], q[2 * l], q[2 * l + 1]);
             else signed8(x, y, signs * 0x01010101u, q[2 * l], q[2 * l + 1]);
         }
         s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
@@ -1082,7 +1086,8 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         masks = reinterpret_cast<uint2*>(sraw + (SWT ? 2 * WR * SW_ROW : 0));
         if (tid < 16) {
             const uint4 m = sign_entry(tid, false);
-            masks[tid] = make_uint2(m.x, m.y);
+            if constexpr (WT == T_IQ3_S) reinterpret_cast<uint32_t*>(masks)[tid] = m.x & 0xfefefefeu;
+            else masks[tid] = make_uint2(m.x, m.y);
         }
     } else if constexpr (IQ_STAGE) {
         signs = reinterpret_cast<uint4*>(sraw + 2 * WR * SW_ROW);
@@ -1573,6 +1578,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             if constexpr (AST == 3) { if (++cur_slot == 3) cur_slot = 0; }
         }
 #else
+        constexpr bool early_iq3 = IQ_STAGE && IQ_FAST && WT == T_IQ3_S;
         for (int s = 0; s < NS; ++s) {
             cp_wait<AST - 2>();
             __syncthreads();
@@ -1580,6 +1586,14 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             if constexpr (SWT) { if (s % SW_SPB == SW_SPB - 2) sw_copy(s / SW_SPB + 2); }   // the ring slot's last reader is behind this stage's barrier; the copy is waited for two slots on
             cp_commit();
             if (!SWT && GU && (s & 3) == 0) prefetch_sb((s >> 2) + PF);
+            // The upper eight warps can unpack into the other buffer while the
+            // lower eight start the current products. The next barrier publishes it.
+            if constexpr (early_iq3) {
+                if (dec && s + 1 < NS) {
+                    put(raw, (s + 1) & 1);
+                    if (s + 2 < NS) load_sw(s + 2, raw);
+                }
+            }
             if (on0) {
                 const uint8_t* W = wt + (s & 1) * WT_BYTES;
                 const float* S = ws + (s & 1) * WS_FLOATS;
@@ -1694,7 +1708,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             // the next stage's weights (into the other buffer, read after the next barrier).  (Decoding them before
             // this stage's products instead was slower on the RTX 5070: a layer of 2048 / 3584 / 8192 tokens, IQ2_S
             // 5.2 / 9.5 / 17.5 ms -> 6.0 / 10.2 / 18.3.)
-            if (s + 1 < NS) {
+            if (!early_iq3 && s + 1 < NS) {
                 put(raw, (s + 1) & 1);
                 if (dec && s + 2 < NS) {
                     if constexpr (TWO_PASS) {

@@ -35447,6 +35447,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ3_PIPE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7861,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:295"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Overlap IQ3_S weight lookups and integer products for pairs of Qwen4 35B expert rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ4XS512_MIN",
    "backends": [
     "cpu"
@@ -51531,7 +51561,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3827,
+     "line": 3841,
      "backend": "cuda",
      "fn": "getenv"
     }

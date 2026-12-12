@@ -292,6 +292,11 @@ On Ampere or newer CUDA cards, `STRATA_PF_WMMA_IQ1M=1` groups the Qwen4 IQ1_M ga
 IQ2_XXS down experts for FP16 matrix products. This changes the order of floating-point sums
 and can change the generated text. Leave it off to keep the per-expert cuBLAS path.
 
+For Qwen4 35B on CUDA, `STRATA_IQ3_PIPE=1` lets the grouped decoder read two IQ3_S
+expert rows together. The gate and up projections use it in expert mode 8, and down
+uses it in modes 7 and 8. This option is off by default. It keeps the GGUF weights
+and the order of each row's sums.
+
 Set `STRATA_BATCH_SOLO_VERIFY=1` to try the single-sequence CUDA graph while one slot is generating. The request
 keeps its assigned slot and prefix cache. Prompt reading and multiple active slots keep using the batch graph.
 
