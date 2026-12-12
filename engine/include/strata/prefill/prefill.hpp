@@ -255,8 +255,9 @@ public:
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Read at most `chunk()` rows into a bound single-GPU slot with the same layout as the main session.
-    /// Reuses the prompt workspace; embeddings, when present, are indexed by absolute cell.
-    bool run_slot_chunk(core::SessionState& session, const int64_t* tokens, int64_t n, int64_t pos0,
+    /// Only the first n tokens advance the slot. Up to n following tokens can warm its next PLE read.
+    /// Embeddings, when present, are indexed by absolute cell.
+    bool run_slot_chunk(core::SessionState& session, const std::vector<int64_t>& tokens, int64_t n, int64_t pos0,
                         bool block_input, const decltype(on_taps)& taps, const float* const* embeddings, std::string& err);
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
@@ -401,6 +402,7 @@ private:
     // the direct successor. The public run() drains the chain once at prompt end.
     struct SlotChunk {
         core::SessionState& session;
+        int64_t available;
         bool block_input;
         const decltype(on_taps)& taps;
         const float* const* embeddings;

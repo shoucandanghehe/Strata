@@ -313,9 +313,9 @@ void session_release(SessionState& s) {
     }
 }
 
-static bool map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy,
+static bool map_qsa(SessionState& s, int64_t cells, std::string& error, uint64_t* vram_needed,
                     const SessionState* donor = nullptr, int64_t share = 0) {
-    if (vram_busy) *vram_busy = false;
+    if (vram_needed) *vram_needed = 0;
     if (!s.qsa_residency) return true;
     auto& r = *s.qsa_residency;
     if (r.poisoned) {
@@ -342,7 +342,7 @@ static bool map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vr
     size_t free_bytes = 0, total_bytes = 0;
     const cudaError_t budget = cudaMemGetInfo(&free_bytes, &total_bytes);
     if (budget != cudaSuccess || additional_bytes > free_bytes) {
-        if (vram_busy) *vram_busy = budget == cudaSuccess;
+        if (vram_needed && budget == cudaSuccess) *vram_needed = additional_bytes;
         error = budget != cudaSuccess
                     ? std::string("elastic QSA: CUDA memory query: ") + cudaGetErrorString(budget)
                     : "elastic QSA: need " + std::to_string(additional_bytes) +
@@ -433,14 +433,14 @@ static bool map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vr
     return true;
 }
 
-bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy) {
-    return map_qsa(s, cells, error, vram_busy);
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, uint64_t* vram_needed) {
+    return map_qsa(s, cells, error, vram_needed);
 }
 
 #if !defined(STRATA_USE_SYCL)
-bool KvPool::map_request(SessionState& ss, const Reservation& request, int64_t cells, std::string& error, bool* busy) {
+bool KvPool::map_request(SessionState& ss, const Reservation& request, int64_t cells, std::string& error, uint64_t* vram_needed) {
     if (!gpu_ || ss.qsa_residency->index_chunks != 0 || cells <= 0)
-        return session_map_qsa(ss, cells, error, busy);
+        return session_map_qsa(ss, cells, error, vram_needed);
     const auto& r = *ss.qsa_residency;
     const auto pending = map_.chunks(request);
     const SessionState* donor = nullptr;
@@ -460,7 +460,7 @@ bool KvPool::map_request(SessionState& ss, const Reservation& request, int64_t c
             share = pages;
         }
     }
-    return map_qsa(ss, cells, error, busy, donor, share);
+    return map_qsa(ss, cells, error, vram_needed, donor, share);
 }
 #endif
 

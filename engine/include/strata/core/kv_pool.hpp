@@ -65,7 +65,7 @@ public:
     uint64_t gpu_bytes() const;
     /// Map an idle lane immediately before bind. Only common physical host chunks can
     /// supply a completed index prefix; the writable suffix and spare are always private.
-    bool map_request(SessionState& ss, const Reservation& r, int64_t cells, std::string& error, bool* busy);
+    bool map_request(SessionState& ss, const Reservation& r, int64_t cells, std::string& error, uint64_t* vram_needed);
 
     /// Gives the session's streamed QSA states the pool's arrays and the session's own chunk table, everything
     /// pointed at the trash chunk. Before any graph that reads the states is captured (they bake the pointers in).

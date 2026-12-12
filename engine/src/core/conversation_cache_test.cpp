@@ -1365,6 +1365,41 @@ int main() {
 
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
+
+        // A completed dynamic slot hands the whole chain to RAM. A borrower
+        // keeps independent metadata, even after the donor goes away.
+        auto at = chain(16);
+        at.used = 42; at.dev_tag = 17; at.pinned = true;
+        const auto* live_gdn = at.gdn.data();
+        const auto* root_gdn = checks.front().gdn.data();
+        const auto* middle_gdn = checks[1].gdn.data();
+        const auto live_bytes = at.bytes(), root_bytes = checks.front().bytes();
+        SavedConversation parked;
+        parked.take_dynamic_checkpoints(std::move(at), std::move(checks));
+        check(parked.live.gdn_bytes().data() == live_gdn && parked.checkpoints.front().gdn_bytes().data() == root_gdn &&
+              parked.live.bytes() == live_bytes && parked.checkpoints.front().bytes() == root_bytes,
+              "dynamic park transfers both GDN allocations and charges their original capacity");
+        ConversationCache cache(parked.bytes(), 1);
+        check(cache.put(std::move(parked)), "park dynamic chain at its exact byte budget");
+        auto lease = cache.lease(cache.best(chain(17).ids, {}, true).serial);
+        check(lease && lease->checkpoints.size() == 3, "lease the whole dynamic chain");
+        auto borrowed = conversation_checkpoints_prefixing(lease->checkpoints, lease->checkpoints[1].ids, false);
+        borrowed.push_back(lease->checkpoints[1]);
+        auto turn = lease->live;
+        turn.used = 43; turn.pinned = false; turn.dev_tag = 0;
+        check(lease->live.used == 42 && lease->live.pinned && lease->live.dev_tag == 17 &&
+              turn.gdn_bytes().data() == live_gdn && turn.bytes() == live_bytes,
+              "a live RAM hit shares only immutable bytes, not usage, pin or device tag");
+        std::weak_ptr<const SavedConversation> donor = lease;
+        lease.reset();
+        cache.clear();
+        check(donor.expired() && borrowed.size() == 2 && borrowed[0].gdn_bytes().data() == root_gdn &&
+              borrowed[1].gdn_bytes().data() == middle_gdn && borrowed[1].gdn_bytes().back() == 8,
+              "an internal RAM hit retains the selected prefix without retaining the donor");
+        SavedConversation continuation;
+        continuation.take_dynamic_checkpoints(std::move(turn), std::move(borrowed));
+        check(continuation.live.gdn_bytes().data() == live_gdn && continuation.checkpoints[1].gdn_bytes().data() == middle_gdn,
+              "reparking an inherited checkpoint never duplicates its allocation");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

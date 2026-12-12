@@ -852,17 +852,32 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             return true;
         };
         std::atomic<uint64_t> valid_rows{0};
-        if (in_ram) {
-            // --ple-io ram already faulted/locked every page into RAM: skip 32K+ per-row madvise syscalls and run ONE
-            // thread-team pass over the whole batch.
-            const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
+        unsigned mmap_thr = 0;
+#if defined(__linux__)
+        // Opt in for BF16 mmap only. Share the serial WILLNEED work between the same threads that read
+        // those pages. Each has a bounded lookahead, even for a batch much larger than the file cache.
+        // Keep shorter batches on the serial hint path: parallel hints slowed cold 512-token reads.
+        if (n_tokens >= 1024 && !in_ram && !impl_->faulted && g_ple_prefetch && impl_->fmt->id == PleFormat::BF16) {
+            const char* v = std::getenv("STRATA_PLE_MMAP_THREADS");
+            if (v) mmap_thr = std::min(max_thr, (unsigned) std::clamp(std::atoi(v), 0, 16));
+        }
+#endif
+        if (in_ram || mmap_thr) {
+            const unsigned use_thr = std::min<unsigned>(in_ram ? n_thr : mmap_thr, (unsigned) ((n + 255) / 256));
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
+                const size_t span = in_ram ? hi - lo : kWin / use_thr;
                 uint64_t ok = 0;
-                for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                if (!in_ram) hint(lo, std::min(lo + span, hi));
+                for (size_t w = lo; w < hi; w += span) {
+                    const size_t end = std::min(w + span, hi);
+                    if (end < hi) hint(end, std::min(end + span, hi));
+                    for (size_t i = w; i < end; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                    if (end < hi) strata::core::progress_beat();
+                }
                 valid_rows.fetch_add(ok, std::memory_order_relaxed);
             };
             for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);

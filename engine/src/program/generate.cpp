@@ -15400,7 +15400,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
-            const ConvCheckpoint* retained_live = nullptr; ///< a finished dynamic slot's exact prompt state
+            ConvCheckpoint* retained_live = nullptr;       ///< exact dynamic prompt state; consumed with checks on capture
             uint64_t replaces = 0;                         ///< publish into the previous image's entry only on success
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
@@ -15674,8 +15674,8 @@ int main(int argc, char** argv) {
                 // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
                 // (the ones this request drops refill the pool right after); what is left goes back
                 std::vector<ConvCheckpoint> storage;
-                if (ckpt_pool.on() && n_st == 0)
-                    for (size_t k = 0; k < view.checkpoints.size() + (src.retained_live == nullptr); ++k) {
+                if (ckpt_pool.on() && n_st == 0 && !src.retained_live)
+                    for (size_t k = 0; k < view.checkpoints.size() + 1; ++k) {
                         ConvCheckpoint c = ckpt_pool.take();
                         if (c.gdn.empty()) break;
                         ++ck_from_pool;
@@ -15693,7 +15693,7 @@ int main(int argc, char** argv) {
                 }
                 auto* const storage_ptr = storage.empty() ? nullptr : &storage;
                 const bool saved = src.retained_live != nullptr
-                    ? strata::core::conversation_snapshot_save_at(image, view, src.session, g, *src.retained_live, err, storage_ptr)
+                    ? strata::core::conversation_snapshot_save_at(image, view, src.session, g, *src.retained_live, err, checks)
                     : strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage_ptr, moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
@@ -15730,10 +15730,11 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
+                const size_t snapshot_tokens = image.live.ids.size();  // save_at consumed src.ids
                 const bool stored = src.replaces ? conversations.replace(src.replaces, std::move(image), held)
                                                  : conversations.put(std::move(image), held, src.retained_live == nullptr);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
+                             stored ? "parked" : "skipped", snapshot_tokens, src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
                 if (segpool != nullptr) {
@@ -18623,7 +18624,8 @@ int main(int argc, char** argv) {
             sl.rd_at = (size_t) sl.p + 1;
             while (sl.next_rd_cut() <= sl.p) sl.rd_cuts.pop_back();
             if (!sl.rd_cuts.empty()) {
-                // A disk image is private to this read; keeping its checkpoints needs no second state allocation.
+                // Disk images are private. Copies from dynamic RAM parks retain only
+                // immutable GDN allocations; pins and usage remain local to the slot.
                 size_t bytes = at->bytes();
                 for (const auto& c : donor->checkpoints)
                     if (c.ids.size() < at->ids.size()) bytes += c.bytes();
@@ -18786,6 +18788,25 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // A long prompt can outgrow the memory left by earlier batches. Reclaim idle CUDA
+        // graphs on a measured shortfall before waiting on another lane or parking a decoder.
+        auto map_index = [&](auto map, uint64_t& needed) {
+            if (map(&needed)) return true;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (v3 && needed) {
+                std::string why;
+                if (ver.make_request_room(needed, why)) {
+                    err.clear();
+                    return map(&needed);
+                }
+                if (!why.empty()) {
+                    needed = 0;
+                    err = std::move(why);
+                }
+            }
+#endif
+            return false;
+        };
         auto dispatch_logical_slots = [&] {
             if (logical_slots.empty()) return true;
             if (nan_flush && kv_pool.sharing()) {
@@ -18895,13 +18916,15 @@ int main(int argc, char** argv) {
                         }
 #endif
                         auto& lane = *bslot_ss[0][b];
-                        bool vram_busy = false;
-                        if (!kv_pool.map_request(lane, next->kv, next->state.pool_cells, err, &vram_busy)) {
+                        uint64_t vram_needed = 0;
+                        if (!map_index([&](uint64_t* need) {
+                                return kv_pool.map_request(lane, next->kv, next->state.pool_cells, err, need);
+                            }, vram_needed)) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                             if (v3 && !release_request(b)) return false;
 #endif
                             // An admitted request keeps its host reservation while another slot owns the VRAM.
-                            if ((vram_busy || next->image) && batch_on()) { err.clear(); return true; }
+                            if ((vram_needed || next->image) && batch_on()) { err.clear(); return true; }
                             const auto& sl = next->state;
                             std::fprintf(stderr, "strata batch: request %d could not map its device KV/index: %s\n",
                                          sl.client, err.c_str());
@@ -19320,7 +19343,8 @@ int main(int argc, char** argv) {
                                  sl.client, (long long) sl.p);
                     return true;
                 }
-                ConvCheckpoint c;
+                ConvCheckpoint c = ckpt_pool.take();
+                c.plan = {};
                 c.ids = sl.ids;
                 c.imgs = imgs_below(sl.imgs, sl.p);
                 const bool saved = strata::core::conversation_checkpoint_save(c, session, g, err);
@@ -19333,13 +19357,17 @@ int main(int argc, char** argv) {
                         // Publish the exact GDN, PLE and index tails before either
                         // branch can overwrite the last partial block.
                         c.pinned = sl.pin == sl.p;
+                        // An active publisher still needs c if admission or publication
+                        // fails. The DMA is joined above; only copy its small state.
+                        c.park_gdn();
+                        ConvCheckpoint published = c;
                         std::vector<ConvCheckpoint> empty;
 #ifdef STRATA_WITH_LOOP
-                        ParkSource src{c.ids, c.imgs, empty, sl.cvec, sl.loop_key, session, {},
+                        ParkSource src{published.ids, published.imgs, empty, sl.cvec, sl.loop_key, session, {},
 #else
-                        ParkSource src{c.ids, c.imgs, empty, sl.cvec, session, {},
+                        ParkSource src{published.ids, published.imgs, empty, sl.cvec, session, {},
 #endif
-                                       nullptr, nullptr, false, " from active request " + std::to_string(sl.client), &c};
+                                       nullptr, nullptr, false, " from active request " + std::to_string(sl.client), &published};
                         if (c.pinned) dynamic_pin.reset();
                         if (!park_source(src, 0)) return false;
                         const auto saved_prefix = ram_match(sl);
@@ -19431,9 +19459,11 @@ int main(int argc, char** argv) {
                 err.clear();
                 auto acquire = [&] {
                     if (!pool_reserve(lane, end, -1, sl.p)) return false;
-                    bool busy = false;
-                    if (!strata::core::session_map_qsa(lane, target, err, &busy)) {
-                        if (busy) err.clear();
+                    uint64_t needed = 0;
+                    if (!map_index([&](uint64_t* need) {
+                            return strata::core::session_map_qsa(lane, target, err, need);
+                        }, needed)) {
+                        if (needed) err.clear();
                         return false;
                     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -21353,9 +21383,17 @@ int main(int argc, char** argv) {
                             if (!kv_pool.sharing() || prepare_slot_write(b, sl.p + n)) {
                                 const auto slice_begin = Clock::now();
                                 // The verifier samples from the final prompt row, which has no image embedding.
-                                std::vector<int64_t> tokens{sl.x};
-                                tokens.reserve((size_t) n);
-                                tokens.insert(tokens.end(), sl.rd.begin() + sl.rd_at, sl.rd.begin() + sl.rd_at + n - 1);
+                                static const bool ple_ahead = strata::program::batch_groups::switch_on(
+                                    std::getenv("STRATA_SLOT_PLE_AHEAD"));
+                                const int64_t remaining = (int64_t) (sl.rd.size() - sl.rd_at) - n;
+                                // A lone bulk reader can overlap the next table read without delaying another lane.
+                                const bool ahead = ple_ahead && v2 && n == sp.chunk() && remaining > o.short_read &&
+                                    std::none_of(bs.begin(), bs.end(), [&](const BSlot& r) { return r.active && &r != &sl; });
+                                const int64_t supplied = n + (ahead ? std::min(n, remaining) : 0);
+                                std::vector<int64_t> tokens;
+                                tokens.reserve((size_t) supplied);
+                                tokens.push_back(sl.x);
+                                tokens.insert(tokens.end(), sl.rd.begin() + sl.rd_at, sl.rd.begin() + sl.rd_at + supplied - 1);
                                 auto& draft = *slot_df2[b];
                                 auto taps = [&](const float* rows, int64_t count, int64_t pos, std::string& why) {
                                     return draft.context(rows, count, pos, why);
@@ -21376,7 +21414,7 @@ int main(int argc, char** argv) {
                                 {
                                     const strata::kernels::MropeTableScope rope(request_positions
                                         ? request_positions + (size_t) slot_mrope_stride * 3 * b : nullptr);
-                                    read_ok = sp.run_slot_chunk(lane, tokens.data(), n, sl.p, o.draft_tap_block, taps,
+                                    read_ok = sp.run_slot_chunk(lane, tokens, n, sl.p, o.draft_tap_block, taps,
                                                                sl.vision ? sl.vision->rows.data() : nullptr, err);
                                 }
                                 busy.store(was_busy);
@@ -21385,7 +21423,7 @@ int main(int argc, char** argv) {
                                     return 1;
                                 }
                                 if (sample) spill_cost.saw_prompt(n, msd(prefill_begin, Clock::now()));
-                                sl.ids.insert(sl.ids.end(), tokens.begin(), tokens.end());
+                                sl.ids.insert(sl.ids.end(), tokens.begin(), tokens.begin() + n);
                                 draft.note_rows(sl.ids.data() + sl.p, n, sl.p);
                                 sl.p += n;
                                 sl.rd_at += (size_t) n;

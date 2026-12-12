@@ -6093,6 +6093,10 @@ bool Verifier::valid_slot(const SessionState* x, std::string& err) const {
 void Verifier::enable_v3_requests() {
     enable_v2_batch_graphs();
     v3_requests_ = v2_batch_graphs_;
+    // Bound the graph high-water mark before a long prompt grows its index. CUDA
+    // can retain graph storage for reuse even after the executable is destroyed.
+    if (const char* value = std::getenv("STRATA_V3_GRAPH_CACHE"))
+        set_batch_graph_limit((size_t) std::max(0, std::atoi(value)));
 }
 
 bool Verifier::append_request(SessionState& session, std::string& err) {

@@ -69,9 +69,21 @@ struct ConversationCheckpoint {
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
 
+    // Dynamic RAM parks publish the completed GDN allocation, not a reference
+    // to a donor image (which would keep its K/V and unrelated turns alive).
+    // Copies keep their own ids, LRU, pin and device tag. A new save writes a
+    // private vector; ordinary checkpoints and disk reads still own `gdn`.
+    std::shared_ptr<const std::vector<uint8_t>> parked_gdn;
+    const std::vector<uint8_t>& gdn_bytes() const { return parked_gdn ? *parked_gdn : gdn; }
+    void park_gdn() {
+        // Only after the producer has joined the checkpoint DMA.
+        if (!parked_gdn && !gdn.empty())
+            parked_gdn = std::make_shared<const std::vector<uint8_t>>(std::move(gdn));
+    }
+
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
-               gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+               gdn_bytes().capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -164,6 +176,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
             auto& dst = out.parts[k][w];
             auto& src = c.stage_parts[k];
             dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
+            dst.parked_gdn = std::move(src.parked_gdn);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
         }
@@ -233,6 +246,15 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+
+    // Dynamic slots are retired after parking. Transfer their joined state;
+    // future requests can carry the same GDN bytes without leasing this image.
+    void take_dynamic_checkpoints(ConversationCheckpoint&& at, std::vector<ConversationCheckpoint>&& checks) {
+        at.park_gdn();
+        for (auto& c : checks) c.park_gdn();
+        live = std::move(at);
+        checkpoints = std::move(checks);
+    }
 
     const KvChunkMap::Prefix* pool_prefix() const {
         for (const auto& layer : kv) if (layer.prefix) return layer.prefix.get();

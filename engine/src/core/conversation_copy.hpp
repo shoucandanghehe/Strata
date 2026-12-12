@@ -189,7 +189,7 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
     ConversationCheckpoint o;
     o.ids = copy_beating(c.ids);
     o.imgs = copy_beating(c.imgs);
-    o.gdn = copy_beating(c.gdn);
+    o.gdn = copy_beating(c.gdn_bytes());
     o.dev_tag = c.dev_tag;   // the same bytes
     o.ple = copy_beating(c.ple);
     o.tails = copy_beating(c.tails);
@@ -221,7 +221,8 @@ inline void assign_beating(V& out, const V& src) {
 inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCheckpoint& c) {
     assign_beating(o.ids, c.ids);
     assign_beating(o.imgs, c.imgs);
-    assign_beating(o.gdn, c.gdn);
+    o.parked_gdn.reset();
+    assign_beating(o.gdn, c.gdn_bytes());
     o.dev_tag = c.dev_tag;
     assign_beating(o.ple, c.ple);
     assign_beating(o.tails, c.tails);
@@ -237,7 +238,7 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
 inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::vector<ConversationCheckpoint>& cs,
                                                                     std::vector<ConversationCheckpoint>* storage = nullptr) {
-    for (const auto& c : cs) core::conversation_checkpoint_join(c.gdn.data());
+    for (const auto& c : cs) core::conversation_checkpoint_join(c.gdn_bytes().data());
     std::vector<ConversationCheckpoint> out;
     out.reserve(cs.size());
     for (const auto& c : cs) {

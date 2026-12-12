@@ -263,9 +263,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 std::vector<ConversationCheckpoint>* storage = nullptr,
                                 std::vector<ConversationCheckpoint>* moved = nullptr);
 // Capture the K/V prefix still in `session` and use its exact earlier running state, not the current one.
+// On success consume that state and the view's checkpoint chain. The caller
+// keeps them valid through validation and capture, including on transfer failure.
 bool conversation_snapshot_save_at(SavedConversation& image, const ConversationView& view, const SessionState& session,
-                                   const ModelGeometry& g, const ConversationCheckpoint& retained_live, std::string& error,
-                                   std::vector<ConversationCheckpoint>* storage = nullptr);
+                                   const ModelGeometry& g, ConversationCheckpoint& retained_live, std::string& error,
+                                   std::vector<ConversationCheckpoint>& checks);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 // Take an independent, shorter image at a checkpoint of an already validated snapshot.

@@ -1617,6 +1617,17 @@ struct PrefillWarmer {
     }
 };
 
+// The index scores are scratch, not persistent KV. At 1M context each extra query
+// costs a MiB. Size the estimate and the real allocation with the same row count.
+static int64_t score_rows() {
+    static const int rows = [] {
+        const char* v = std::getenv("STRATA_PF_SCORE_ROWS");
+        const int n = v ? std::atoi(v) : 0;
+        return n > 0 && n <= 256 ? n : 256;
+    }();
+    return rows;
+}
+
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
@@ -1657,7 +1668,7 @@ struct Prefill::Impl {
     float* tp_ref_sc = nullptr;           // STRATA_SELECT_TWO_PASS_CHECK=1 when m.attn is too small: today's row and ids
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
-    int64_t sel_batch = 256, max_blocks = 0;
+    int64_t sel_batch = score_rows(), max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
@@ -1767,6 +1778,9 @@ struct Prefill::Impl {
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
+    // A slot may yield, be cancelled or change its next cut. Only reuse the exact n-grams prepared here.
+    std::vector<int64_t> ple_ahead_ids;      // two predecessors followed by the offered rows
+    int ple_ahead_buf = 0;
     bool ple_compact[2] = {false, false};    // STRATA_PLE_COMPACT: the pinned buffer holds raw IQ4_NL rows
     uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
@@ -3970,7 +3984,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, score_rows(), 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
@@ -4448,10 +4462,10 @@ struct KvaTap {
 };
 }  // namespace
 
-bool Prefill::run_slot_chunk(core::SessionState& session, const int64_t* tokens, int64_t n, int64_t pos0,
+bool Prefill::run_slot_chunk(core::SessionState& session, const std::vector<int64_t>& tokens, int64_t n, int64_t pos0,
                              bool block_input, const decltype(on_taps)& taps, const float* const* embeddings, std::string& err) {
-    const SlotChunk slot{session, block_input, taps, embeddings};
-    return run_impl(tokens, n, pos0, err, &slot);
+    const SlotChunk slot{session, (int64_t) tokens.size(), block_input, taps, embeddings};
+    return run_impl(tokens.data(), n, pos0, err, &slot);
 }
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot) {
@@ -4589,8 +4603,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ple.w.key_bf16 != nullptr || ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ple, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(C, n - c0);
+    const int64_t ple_n = slot && ple_on && ple.table->mode() == strata::kernels::PleIo::Mmap ? slot->available : n;
+    const bool prepared = slot && ple_on && (int64_t) m.ple_ahead_ids.size() >= n + 2 &&
+        m.ple_ahead_ids[0] == prev0[0] && m.ple_ahead_ids[1] == prev0[1] &&
+        std::equal(tokens, tokens + n, m.ple_ahead_ids.begin() + 2);
+    m.ple_ahead_ids.clear();
+    auto ple_gather = [&m, &ple, tokens, ple_n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = std::min(C, ple_n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -4612,7 +4631,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     };
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
-    int ple_buf = 0;
+    int ple_buf = prepared ? m.ple_ahead_buf : 0;
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -4815,7 +4834,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
-        if (ple_on && !ple_next.valid())
+        if (ple_on && !prepared && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
                 return ple_gather(c0, b, ple_next_err);
@@ -4826,7 +4845,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!ple_pending) return true;
             ple_pending = false;
             const auto tp = Clock::now();
-            if (!ple_next.get()) {
+            if (!prepared && !ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
@@ -4857,7 +4876,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
-            if (c0 + C < n) {
+            if (c0 + C < ple_n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -8740,6 +8759,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             host_chunk_ms += ms_since(toc2);
         }
     }
+    if (slot && ple_next.valid()) {
+        // Finish the host read before releasing the caller's token span. The other buffer has not been uploaded.
+        if (!ple_next.get()) { err = ple_next_err; return false; }
+        m.ple_ahead_ids.assign({prev[0], prev[1]});
+        m.ple_ahead_ids.insert(m.ple_ahead_ids.end(), tokens + n, tokens + ple_n);
+        m.ple_ahead_buf = ple_buf;
+    }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
 #ifdef STRATA_WITH_LOOP
@@ -9285,6 +9311,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
     Impl& m = *impl_;
+    m.ple_ahead_ids.clear();
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session

@@ -190,6 +190,11 @@ int main() {
         check(session_file_read(good.string(), id, back, read, error), "read succeeds");
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
+        back.live.park_gdn();
+        for (auto& c : back.checkpoints) c.park_gdn();
+        const auto parked = dir / "parked.bin";
+        check(session_file_write(parked.string(), back, id, written, error) && slurp(parked) == slurp(good),
+              "the parked live GDN and checkpoint chain serialize to identical v1 bytes");
     }
     {
         SavedConversation flat;

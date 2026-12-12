@@ -251,6 +251,20 @@ Set `STRATA_SLOT_CHUNK_PREFILL=1` with `--no-prefill-borrow` to read a lone text
 directly into its assigned slot. The scheduler checks for new requests and cancellation between chunks. When
 another slot is active, prompts and replies use the same small mixed windows as before.
 
+For a lone V2 or V3 reader, `STRATA_SLOT_PLE_AHEAD=1` looks up the next chunk's mapped n-gram rows
+while the GPU processes the current chunk. It checks the tokens and their two predecessors before reuse.
+A new request or a shorter checkpoint cut can still change the next chunk. On Linux, set
+`STRATA_PLE_MMAP_THREADS=8` to try parallel page hints and reads on a mapped BF16 table.
+This applies to batches of at least 1,024 tokens. Both settings are off by default.
+
+Dynamic slots hand completed checkpoints to the RAM cache. Follow-up requests share the read-only
+recurrent state and keep their own turn history. If a V3 request needs more GPU memory for its
+attention index, the engine first tries to release unused batch graphs.
+For long contexts, `STRATA_PF_SCORE_ROWS=32` scores 32 queries at a time instead of 256.
+This reduces temporary GPU memory while keeping the same context and number of selected keys.
+`STRATA_V3_GRAPH_CACHE=24` keeps up to 24 batch layouts and evicts the least recently used one
+when another layout is needed. This trades recapture time for memory. Unset or zero leaves the count uncapped.
+
 Set `STRATA_BATCH_SOLO_VERIFY=1` to try the single-sequence CUDA graph while one slot is generating. The request
 keeps its assigned slot and prefix cache. Prompt reading and multiple active slots keep using the batch graph.
 

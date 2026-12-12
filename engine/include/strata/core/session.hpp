@@ -130,7 +130,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// return 0 for unsupported geometry or layout. Map before using the resident window or indexed snapshots.
 /// `cells` is the extent actually needed (0 maps the minimum for warmup); mapping never shrinks it.
 /// Serialize residency changes with work on this session and call them outside stream capture.
-bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, bool* vram_busy = nullptr);
+/// On a space shortfall, `vram_needed` reports the bytes this mapping would allocate, otherwise zero.
+bool session_map_qsa(SessionState& s, int64_t cells, std::string& error, uint64_t* vram_needed = nullptr);
 /// Detach any immutable index pages touched by a rewind (including the moving spare).
 /// Called outside graph capture, before a KV write or a checkpoint's running-state copy.
 bool session_prepare_index_write(const SessionState& s, int64_t first);
