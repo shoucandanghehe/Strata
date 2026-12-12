@@ -53053,6 +53053,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_PACK_SCORES",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5922,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:265"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Pack more prompt queries into the existing index score buffer when the prefix is short.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_PAD",
    "backends": [
     "cuda-hip",
@@ -54162,6 +54192,36 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/NVIDIA_V100.md:62), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_WMMA_IQ1M",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 2107,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:275"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Run Qwen4 IQ1_M / IQ2_XXS prompt experts in FP16 groups. The order of floating-point sums changes.",
    "retire_after": "",
    "retired_in": ""
   },

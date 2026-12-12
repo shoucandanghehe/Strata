@@ -50,6 +50,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/home_cpus.hpp"
 
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -2098,7 +2099,21 @@ bool pf_wmma() {
     return on;
 #endif
 }
-// The down formats gemm_iq_f16_grouped's tiles read: Q2_0 (42) and IQ4_NL (20) at K % 128 == 0,
+// Qwen4 GSQ-RCO IQ3_XXS: the IQ1_M / IQ2_XXS pair already runs FP16, unlike the layers STRATA_PF_WMMA
+// would switch from quantized activations. Both products can use the grouped kernel's 256-wide dq_dispatch
+// tiles (83 KiB shared memory per block); keep this experiment local to one Ampere-or-newer CUDA device.
+bool pf_iq1m_wmma() {
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+    const char* v = std::getenv("STRATA_PF_WMMA_IQ1M");
+    if (v == nullptr || v[0] != '1' || N != 2048 || kFF != 512 || core::peer_portable()) return false;
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8;
+#else
+    return false;
+#endif
+}
+// The down formats STRATA_PF_WMMA selects: Q2_0 (42) and IQ4_NL (20) at K % 128 == 0,
 // plus Q4_K (12), Q5_K (13), Q6_K (14, when STRATA_Q6K_EXPERTS is built), IQ3_S (21), and IQ4_XS (23)
 // when K % 256 == 0 (e.g. Qwen4 q4_lite kFF = 512).
 inline bool wmma_down_type(int dt, int64_t k_ff) {
@@ -2168,6 +2183,7 @@ const MmqPlan& mmq_plan() {
         const bool on = mmq::built() && !gp100 && (env == nullptr || std::atoi(env) != 0);
 #endif
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
+        const bool iq1m_wmma = on && lay.native && pf_iq1m_wmma();
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fo.assign(p.layer.size(), 0);
         p.wmma_only.assign(p.layer.size(), 0);
@@ -2182,16 +2198,18 @@ const MmqPlan& mmq_plan() {
             // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
             if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
                 // pf_wmma: a format dq_dispatch takes (IQ1_M, Q4_K/Q5_K/Q6_K/IQ3_S/IQ4_XS/IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-                if (pf_wmma() && lay.native && wmma_down_type(dt, kFF) && strata::kernels::iq_row_bytes(gt, N) > 0) {
+                p.fallback = true;   // the grouped FP16 tiles also need Xs and Hh
+                const bool iq1m = iq1m_wmma && gt == 29 && dt == 16 && !lay.fmt[(size_t) l].tail_off;
+                if (iq1m || (pf_wmma() && lay.native && wmma_down_type(dt, kFF) && strata::kernels::iq_row_bytes(gt, N) > 0)) {
                     p.layer[(size_t) l] = 1;
                     p.wmma_only[(size_t) l] = 1;
                     p.any = true;
                     p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
                     p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
-                    mf_note("mmq-grouping, FP16 WMMA tiles", "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
+                    mf_note("mmq-grouping, FP16 WMMA tiles", iq1m ? "STRATA_PF_WMMA_IQ1M=1 groups the FP16 experts"
+                            : "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
                     continue;
                 }
-                p.fallback = true;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
                 if (on && lay.native && (fused::native_supported(gt, dt) ||
                     (!lay.fmt[(size_t) l].had_gu && !lay.fmt[(size_t) l].had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(gt, dt)))) {
@@ -4608,7 +4626,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         m.ple_ahead_ids[0] == prev0[0] && m.ple_ahead_ids[1] == prev0[1] &&
         std::equal(tokens, tokens + n, m.ple_ahead_ids.begin() + 2);
     m.ple_ahead_ids.clear();
-    auto ple_gather = [&m, &ple, tokens, ple_n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
+    auto ple_gather = [&m, &ple, tokens, ple_n, prev0, C, slot](int64_t c0, int buf, std::string& e) -> bool {
+        // The async reader and its mmap workers inherit the CUDA submitter's single core.
+        // Restore the process CPU set before applying any explicit auxiliary placement.
+        if (slot && ple_n > C) strata::platform::widen_to_home();
+        strata::aux_cpus::pin_current_thread();
         const int64_t T = std::min(C, ple_n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
@@ -4835,10 +4857,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
         if (ple_on && !prepared && !ple_next.valid())
-            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
-                strata::aux_cpus::pin_current_thread();
-                return ple_gather(c0, b, ple_next_err);
-            });
+            ple_next = std::async(std::launch::async, ple_gather, c0, ple_buf, std::ref(ple_next_err));
         bool ple_pending = ple_on;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
@@ -4882,10 +4901,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
-                    strata::aux_cpus::pin_current_thread();
-                    return ple_gather(c1, b, ple_next_err);
-                });
+                ple_next = std::async(std::launch::async, ple_gather, c0 + C, ple_buf ^ 1, std::ref(ple_next_err));
             }
             ple_buf ^= 1;
             stats_.ms_ple += ms_since(tp);
@@ -5882,6 +5898,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);
+                    int64_t score_stride = m.max_blocks, score_batch = m.sel_batch;
+                    bool identity = false;
 #if !defined(STRATA_GPU_METAL)
                     // STRATA_SELECT_TWO_PASS=1 (qsa_two_pass.hpp): the tensor-core scorer's calls whose last query has
                     // STRATA_SELECT_TWO_PASS_MIN blocks or more score every block in single-pass TF32 and again in 3xTF32
@@ -5897,9 +5915,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                    // The final step bounds every query, including its incomplete block. Pack more rows into
+                    // the same scratch when the live prefix is much shorter than the configured context.
+                    static const bool pack_scores = [] {
+                        const char* v = std::getenv("STRATA_PF_PACK_SCORES");
+                        return v && v[0] == '1';
+                    }();
+                    if (pack_scores && !tp_on) {
+                        score_stride = std::min(m.max_blocks, (tp_nbid + 32) & ~int64_t(31));
+                        score_batch = std::min(T, m.sel_batch * m.max_blocks / score_stride);
+                        const auto* last = m.steps_host.data() + (T - 1) * strata::kernels::kStepCount;
+                        identity = last[strata::kernels::kStepNKv] <= last[strata::kernels::kStepWidth];
+                    }
 #endif
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                        const int64_t nb = std::min(m.sel_batch, T - t0);
+#endif
+                    for (int64_t t0 = 0; t0 < T; t0 += score_batch) {
+                        const int64_t nb = std::min(score_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
@@ -5914,12 +5946,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
-                        if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                        if (!identity && !tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                             steps0, nb, score_stride, s, m.sel_scores,
                                                                              m.cs, active)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                              score_stride, s, m.sel_scores, m.cs, active);
+                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, score_stride, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
@@ -6993,11 +7025,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             });
                         }
                         // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU or P2P peer with compact buffers, native pack, supported down format)
-                        const bool wmma_l = use_mmq && pf_wmma() && !fused_l &&
+                        const bool wmma_only = use_mmq && mmq_plan().wmma_only[(size_t) l];
+                        const bool wmma_l = use_mmq && !fused_l && (wmma_only || (pf_wmma() && wmma_down_type(mmq_dt, kFF))) &&
                                             (on_peer.empty() || (m.pp && m.pp->p2p && m.pp->compact && !had_gu && !had_d)) &&
-                                            lay.native && wmma_down_type(mmq_dt, kFF) && !lay.fmt[(size_t) l].tail_off &&
-                                            strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
-                        if (use_mmq && mmq_plan().wmma_only[(size_t) l] && !wmma_l) {
+                                            lay.native && !lay.fmt[(size_t) l].tail_off && strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
+                        if (wmma_only && !wmma_l) {
                             err = "prefill: an IQ1_M layer in the MMQ grouping needs the WMMA tiles, which this chunk cannot take";
                             return false;
                         }

@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (562)
+## Switches you can turn on (564)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -402,12 +402,14 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_MXFP8_MOE` | number | NVIDIA and AMD | - |
 | `STRATA_PF_P1A_FL3` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_P1A_L2` | on / off | NVIDIA and AMD | - |
+| `STRATA_PF_PACK_SCORES` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_PF_PEER_CPU` | number | NVIDIA and AMD | - |
 | `STRATA_PF_SCORE_ROWS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_PF_SG_DOT` | on / off | NVIDIA | - |
 | `STRATA_PF_SWITCH_MIN_T` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [STRIX_HALO.md](STRIX_HALO.md), [README.md](bench-results/2026-10-09-community-4x-rx-7900-xt/README.md) |
 | `STRATA_PF_WMMA` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md), [README.md](bench-results/2026-10-07-v100-prompt-experts/README.md) |
 | `STRATA_PF_WMMA2` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
+| `STRATA_PF_WMMA_IQ1M` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_PIN_BY_NEED` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DOCKER.md](DOCKER.md), [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md) |
 | `STRATA_PIN_GUARD` | number | NVIDIA and AMD | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | `STRATA_PIN_RESERVE_GIB` | number | NVIDIA and AMD | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |

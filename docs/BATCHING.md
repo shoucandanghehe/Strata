@@ -260,10 +260,21 @@ This applies to batches of at least 1,024 tokens. Both settings are off by defau
 Dynamic slots hand completed checkpoints to the RAM cache. Follow-up requests share the read-only
 recurrent state and keep their own turn history. If a V3 request needs more GPU memory for its
 attention index, the engine first tries to release unused batch graphs.
-For long contexts, `STRATA_PF_SCORE_ROWS=32` scores 32 queries at a time instead of 256.
-This reduces temporary GPU memory while keeping the same context and number of selected keys.
+For long contexts, `STRATA_PF_SCORE_ROWS=32` reserves index scores for 32 full-length queries instead
+of 256. This reduces temporary GPU memory while keeping the same context and number of selected keys.
+On CUDA, `STRATA_PF_PACK_SCORES=1` fits more queries into this space while the prefix is short.
+It uses the last query's position to size the rows and keeps the two-pass scorer's own layout.
 `STRATA_V3_GRAPH_CACHE=24` keeps up to 24 batch layouts and evicts the least recently used one
 when another layout is needed. This trades recapture time for memory. Unset or zero leaves the count uncapped.
+
+On a compute capability 8.6 GPU with the Qwen4 35B engine, `STRATA_PF_FUSED_NT=256` also covers
+signed IQ down projections. IQ2 gate/up uses smaller thread blocks so two can run together.
+For IQ3 gate/up with IQ3 or IQ2_S down, larger blocks overlap unpacking with matrix products.
+The kernels use the same resident expert weights as decoding.
+
+On Ampere or newer CUDA cards, `STRATA_PF_WMMA_IQ1M=1` groups the Qwen4 IQ1_M gate/up and
+IQ2_XXS down experts for FP16 matrix products. This changes the order of floating-point sums
+and can change the generated text. Leave it off to keep the per-expert cuBLAS path.
 
 Set `STRATA_BATCH_SOLO_VERIFY=1` to try the single-sequence CUDA graph while one slot is generating. The request
 keeps its assigned slot and prefix cache. Prompt reading and multiple active slots keep using the batch graph.
