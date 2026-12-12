@@ -167,7 +167,7 @@ public:
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
-        return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
+        return t >= 0 && t < strata::kernels::kVerifyLongT && ((nf_mask_ >> t) & 1u) != 0;
     }
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
@@ -309,8 +309,13 @@ public:
     // per window for all the sequences.  Row s's arithmetic is the single-token window's, so a slot's greedy
     // tokens are its solo greedy tokens (modulo the multi-token CPU kernel choice: STRATA_IQ_MT_MIN=1).
     //
-    // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
-    // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
+    // `init_slots` once after `init`; max_t limits participating rows, not registered sessions.
+    // A layer split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
+    /// Single-device CUDA, before init: enable shape caching and allow zero initial sessions.
+    void enable_v3_requests();
+    /// After init_slots, at an idle boundary, register an independently owned session at n_slots().
+    /// The session and its device addresses must stay valid through graph replay.
+    bool append_request(SessionState& session, std::string& err);
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
     /// CUDA only. Register stable device [physical slot][stride cells][3] storage before slot graph capture.
@@ -339,6 +344,8 @@ public:
     bool commit_slot_prefixes_wait(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+    /// At an admission boundary, give idle graph memory back before queueing a ready request.
+    bool make_request_room(uint64_t bytes, std::string& err);
     /// Single-device dynamic slots only, before the first batch. Cache one window/commit pair per
     /// shape within the same LRU limit. A change of physical slots rebinds both graphs before launch.
     void enable_v2_batch_graphs();
@@ -550,6 +557,7 @@ private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
+    bool valid_slot(const SessionState* session, std::string& err) const;
     std::vector<SessionState*> slots_;
     const int32_t* slot_mrope_arena_ = nullptr;
     int32_t slot_mrope_stride_ = 0;
@@ -569,15 +577,21 @@ private:
         BatchGraphs& operator=(const BatchGraphs&) = delete;
         ~BatchGraphs();
         cudaGraphExec_t window = nullptr, commit = nullptr;
+        cudaGraphExec_t gdn_commit = nullptr;   ///< V3: independent of the slots bound into window and commit
+        cudaError_t launch_commit(cudaStream_t stream) const;
         std::vector<int> bound_rows;   ///< V2 only; exact keys already identify their physical slots
         uint64_t used = 0;
     };
     std::map<std::vector<int>, BatchGraphs> batch_graphs_;
     std::vector<int> batch_key_;          ///< staged once for the window and its matching commit
     bool v2_batch_graphs_ = false;
+    bool v3_requests_ = false;
+    strata::kernels::GdnRequest* h_gdn_runs_ = nullptr;
+    strata::kernels::GdnRequests gdn_requests_;
+    bool capture_gdn_commit(cudaGraphExec_t& exec, std::string& err);
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
-    int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
+    int last_rows_[strata::kernels::kVerifyLongT] = {};   ///< also used by run_solo_slot
     // batch_launch / batch_poll (with external serving, batch_serve runs on another thread: running and the served
     // layer count are atomics, set by batch_launch before running)
     std::atomic<bool> b_running_{false};
@@ -606,7 +620,7 @@ private:
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
-    int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
+    int64_t last_pos_b_[strata::kernels::kVerifyLongT] = {};
     bool bind_batch_graph(cudaGraphExec_t& exec, cudaGraph_t graph, const char* what, std::string& err);
     bool capture_batch(const int* rows, int S, int hbase, cudaGraphExec_t& ex, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
@@ -782,8 +796,8 @@ private:
     std::vector<std::array<std::array<double, kProfPer>, 2>> prof_t_sum_;      // per window size T (1..kVerifyLongT), allocated lazily when profiling
     int64_t prof_t_win_[strata::kernels::kVerifyLongT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
-    unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
-    int64_t rs_win_[strata::kernels::kVerifyLongT + 1] = {};
+    unsigned long long* rs_dev_ = nullptr;    // [17 T][n_layers][16 rows]: experts new to the row
+    int64_t rs_win_[17] = {};
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
@@ -865,10 +879,11 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
-    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
+    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyLongT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
+    static_assert(strata::kernels::kVerifyLongT <= 64);
+    uint64_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k

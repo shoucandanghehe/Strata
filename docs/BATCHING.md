@@ -295,6 +295,29 @@ For two lanes, `STRATA_V2_DRAFT=1` also tries a shared DFlash2 graph when the pa
 and uses BF16 draft rings with DP4A block projections. The start-up log says which path was selected.
 To exercise the scheduler, run `python terminal/tools/dynamic_batch_test.py --help` for the native test inputs.
 
+### Let the batch grow with the requests (experimental)
+
+Set `STRATA_V3=1` with the same single-GPU Qwen4 settings above. It enables V2 and its shared GPU KV pool.
+Start with `--batch 2`. The two initial sessions stay warm. As requests arrive, the engine maps more
+state on demand, up to the available video memory and the current build's 64 request addresses.
+It releases the extra state pages when the requests finish. Further requests can queue.
+
+Each ready request gets one row before DFlash2 gets spare rows. A lone request keeps its usual draft
+window. The row budget starts at 16, or the build's maximum if smaller. Use
+`STRATA_V3_ROWS` to set the budget up to the build's maximum. With a budget of 8 and 16 requests
+in memory, two successive steps cover all 16. Their states stay in place between steps. Set
+`STRATA_BATCH_WIDE_DF2=1` to let drafts use the wider budget too. Varying draft lengths can
+create many different graph shapes.
+Only requests with compatible speed projection settings run together.
+
+`/metrics` shows the row budget in `live.batch_rows`, the number of reusable request addresses in
+`live.resident_count`, and the work assigned to them in `live.slots`. The address count can stay high
+after the memory is released. `live.logical_requests` includes requests waiting to run.
+
+To measure simultaneous decoding, set `STRATA_V3_TRACE=1` and add `--decode --clients 16 --tokens 256
+--runs 3` to the native test above. The trace lists the requests in each decode step. The report includes
+the longest pause in each stream and aggregate throughput after every request has returned a first token.
+
 ### Long prompts that move from solo to a batch slot
 
 The handoff above needs prompt-cache state. With `--prompt-cache 0`, moving a long request from the solo path into

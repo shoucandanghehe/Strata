@@ -1472,6 +1472,19 @@ __global__ void quant_pair_kernel(const float* taps, const int32_t* layout, int 
     const int src = col < layout[0] ? layout[1] + col : layout[2] + col - layout[0];
     quant_block(taps[(size_t) src * K + blk * 32 + (threadIdx.x & 31)], blk, col, K, xq, xd);
 }
+
+#if !defined(STRATA_EXPERIMENTAL_SM60) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+#define DF2_GRID_CONSTANT const __grid_constant__
+#else
+#define DF2_GRID_CONSTANT const
+#endif
+
+__global__ void quant_group_kernel(const float* taps, DF2_GRID_CONSTANT Df2ContextRows layout, int K, int8_t* xq, float* xd, int32_t* pos) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y;
+    if (blk * 32 >= K) return;
+    if (blockIdx.x == 0 && threadIdx.x == 0) pos[col] = layout.pos[col];
+    quant_block(taps[(size_t) layout.src[col] * K + blk * 32 + (threadIdx.x & 31)], blk, col, K, xq, xd);
+}
 #endif
 
 #if !defined(__HIPCC__)
@@ -1657,7 +1670,7 @@ __global__ void norm_rope_bf16_qk_kernel(uint16_t* __restrict__ q, uint16_t* __r
 #endif
 
 // the context update's ring write: K norm + rope of (row, head) and the V copy, both into the head-major ring slot pos % slots
-__global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
+__device__ __forceinline__ void kv_ring_row(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
                                const float* table_, float* kring_, float* vring_, int slots, int heads, float eps,
                                int64_t* tag_, const int32_t* epoch_ptr_) {
     const float* DF2_PDL_RESTRICT kin = kin_;
@@ -1689,6 +1702,12 @@ __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float
     kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
     vring[at] = vin[((size_t) r * heads + h) * HD + d];
     if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+}
+
+__global__ void kv_ring_kernel(const float* kin, const float* vin, const float* gk, const int32_t* pos,
+                               const float* table, float* kring, float* vring, int slots, int heads, float eps,
+                               int64_t* tag, const int32_t* epoch) {
+    kv_ring_row(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
 }
 
 // BF16 KV ring write: bit-exact round-to-nearest-even bf16 matching attn_part_tc_kernel's conversion, halving KV ring traffic.
@@ -1752,6 +1771,19 @@ __global__ void kv_ring_pair_kernel(const float* kin, const float* vin, const fl
     kv_ring_bf16_row(kin, vin, gk, pos, table, static_cast<uint16_t*>(dst.k), static_cast<uint16_t*>(dst.v),
                      slots, heads, eps, dst.tags, dst.epoch);
 }
+
+template<bool BF16>
+__global__ void kv_ring_group_kernel(const float* kin, const float* vin, const float* gk, const int32_t* pos,
+                                     const float* table, DF2_GRID_CONSTANT Df2RingRows rings, int slots, int heads, float eps) {
+    const auto& dst = rings.dst[blockIdx.x];
+    if constexpr (BF16)
+        kv_ring_bf16_row(kin, vin, gk, pos, table, static_cast<uint16_t*>(dst.k), static_cast<uint16_t*>(dst.v),
+                         slots, heads, eps, dst.tags, &dst.epoch);
+    else
+        kv_ring_row(kin, vin, gk, pos, table, static_cast<float*>(dst.k), static_cast<float*>(dst.v),
+                    slots, heads, eps, dst.tags, &dst.epoch);
+}
+#undef DF2_GRID_CONSTANT
 #endif
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
@@ -2409,6 +2441,22 @@ void df2_kv_ring_pair(const float* kin, const float* vin, const float* gk, const
     kv_ring_pair_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(
         kin, vin, gk, pos, table, a, b, split, slots, heads, eps);
     check("kv_ring_pair");
+}
+
+void df2_quant_group(const float* taps, const Df2ContextRows& layout, int K, int rows, void* xq, float* xd, int32_t* pos, void* stream) {
+    quant_group_kernel<<<dim3((K / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(
+        taps, layout, K, static_cast<int8_t*>(xq), xd, pos);
+    check("quant_group");
+}
+
+void df2_kv_ring_group(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                       const Df2RingRows& rings, bool bf16, int slots, int rows, int heads, float eps, void* stream) {
+    const dim3 grid(rows, heads);
+    if (bf16)
+        kv_ring_group_kernel<true><<<grid, HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, rings, slots, heads, eps);
+    else
+        kv_ring_group_kernel<false><<<grid, HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, rings, slots, heads, eps);
+    check("kv_ring_group");
 }
 #endif
 

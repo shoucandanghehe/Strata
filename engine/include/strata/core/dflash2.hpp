@@ -65,7 +65,8 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// Batch slots and layer splits.  A slot's drafter shares this one's immutable pack, embedding callback and draft head (same card) and owns only
-    /// its ring, buffers, streams and graphs (about 100 MiB): `clone_alloc` after the parent's `load`, `clone_bind` after its `bind`, then `set_max_drafts` and `prepare` as for the parent.
+    /// its ring, buffers, streams and graphs. Use a fresh object for each clone; discard it on failure. A bound
+    /// clone can itself be the source. Only the original pack owner must outlive the clones. Graphs are lazy unless prepared.
     bool clone_alloc(const Dflash2Drafter& parent, std::string& err);   ///< after the parent's load: streams and buffers (before the expert cache is sized)
     bool clone_bind(const Dflash2Drafter& parent, std::string& err);    ///< after the parent's bind: the shared head, embedding and the draft logits
     /// Copy another drafter's context (ring, tags, token history, epoch) exactly: a request that moves between the solo session and a batch slot.  Same card.
@@ -171,6 +172,15 @@ public:
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
 #if !defined(STRATA_USE_HIP)
+    /// Committed verifier rows, one range per distinct drafter sharing the same pack. The caller notes tokens
+    /// separately. One packed projection updates all rings and finishes before the verifier reuses taps.
+    /// Call on the decode thread, outside any other group or prompt update using the same pack owner.
+    struct ContextInput { Dflash2Drafter* drafter; int first; int count; int64_t pos; };
+    static bool context_group(const float* taps, const ContextInput* inputs, int count, std::string& err);
+    /// After a context-only round, draft at the next position without replaying the last row.
+    bool can_draft_current(int64_t pos) const { return pos > 0 && have_ctx_ == pos && !has_deferred(); }
+    bool draft_current(int64_t pos, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+
     /// Two fixed CUDA slots and a stable verifier tap buffer. The pair borrows both drafters
     /// (bind and set widths first); their ordinary graphs remain usable between paired rounds.
     class Pair {
@@ -234,7 +244,10 @@ private:
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* peer = nullptr);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* peer = nullptr);
     bool record_selector(cudaStream_t cs, std::string& err);
-    bool capture(cudaGraphExec_t& slot, int n, const float* taps, std::string& err, Dflash2Drafter* peer = nullptr);
+    bool record_graph(int n, const float* taps, std::string& err, Dflash2Drafter* peer);
+    bool capture(cudaGraphExec_t& slot, int n, const float* taps, std::string& err, Dflash2Drafter* peer = nullptr, bool warmup = false);
+    void graph_oom();
+    bool launch_round(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     void stage_round(int n, int64_t pos, int32_t anchor);
     void read_round(int32_t* drafts, float* probs, const Dflash2Drafter& staging, int offset);
     bool alloc(std::string& err);
@@ -252,7 +265,7 @@ private:
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
-    bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
+    Dflash2Drafter* pack_owner_ = this;   ///< owns the pack, bound head and the shared context group's scratch
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
@@ -307,10 +320,11 @@ private:
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
+    bool graph_oom_ = false;  ///< lazy graph allocation failed: run uncaptured widths on the same stream
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
-    int64_t have_ctx_ = 0;
+    int64_t have_ctx_ = 0;   ///< end of the most recent context update (can be below ring_hi_ after rewind)
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
     struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
@@ -356,6 +370,7 @@ private:
     // Lazy batched context scratch (kCtxBatch = 64 rows, ~2.2 MiB) for fast zero-sync prompt context updates
     struct CtxBatch;
     CtxBatch* ctx_batch_ = nullptr;
+    bool group_scratch_failed_ = false;   ///< avoid retrying an allocation on every decode step
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
 };

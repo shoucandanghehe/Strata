@@ -117,14 +117,15 @@ struct SessionState {
 ///
 /// `borrow_rope` sizes a session whose QSA states all borrow another session's RoPE table (the batch slots: the
 /// table depends only on the context length, 64 MiB at 262K).
+/// `window_only` leaves out the scalar GDN and QSA workspaces: prefill and verification own their row scratch.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1, bool borrow_rope = false, bool elastic_qsa = false);
+                       int64_t layer_hi = -1, bool borrow_rope = false, bool elastic_qsa = false, bool window_only = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// `share_rope` (a state on the same device, built for at least `max_cells`) gives every QSA state its RoPE table
 /// instead of building one; size the carve with `borrow_rope = true` then.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr,
-                      bool elastic_qsa = false);
+                      bool elastic_qsa = false, bool window_only = false);
 /// Elastic QSA reserves stable addresses at init. Its CUDA arena excludes those payloads; sizing/init
 /// return 0 for unsupported geometry or layout. Map before using the resident window or indexed snapshots.
 /// `cells` is the extent actually needed (0 maps the minimum for warmup); mapping never shrinks it.

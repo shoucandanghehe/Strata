@@ -970,6 +970,7 @@ class StrataEngine:
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
+        self.resident_count: int | None = None
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
@@ -1164,6 +1165,10 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        # V3 keeps --batch as the warm start. Only BCAPACITY grows its reusable device state;
+        # the legacy slot queues below are never indexed by a dynamic BGEN client.
+        if self.info.get("strata_v3"):
+            self.resident_count = self.batch
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1271,6 +1276,18 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if line.startswith("BSTEP"):               # optional V3 step trace
+                continue
+            if line.startswith("BCAPACITY"):
+                try:
+                    count = int(line.split(maxsplit=1)[1])
+                except (IndexError, ValueError):
+                    continue
+                if clients is not None:
+                    with self.slot_cv:
+                        if self.proc is proc and self.resident_count is not None and count > self.resident_count:
+                            self.resident_count = count
+                continue
             if line.startswith("POOL "):                # --kv-pool-tokens: the shared KV pool's use, for /metrics
                 if self.proc is not proc:
                     continue
@@ -1328,6 +1345,9 @@ class StrataEngine:
                 for request in clients.values():
                     request.lines.put(None)
                 clients.clear()
+                if self.proc is proc and self.resident_count is not None:
+                    self.resident_count = 0
+                    self.pool = None
                 self.slot_cv.notify_all()
 
     def death_note(self) -> str:
@@ -1488,7 +1508,8 @@ class StrataEngine:
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
         info = dict(self.info)
-        for key in ("dynamic_kv_slots", "dynamic_prefix_cache", "dynamic_slot_vision", "strata_v2"):
+        for key in ("dynamic_kv_slots", "dynamic_prefix_cache", "dynamic_slot_vision", "strata_v2",
+                    "strata_v2_gpu_pool", "strata_v3", "batch_rows", "batch_slots", "slot_logprobs"):
             info.pop(key, None)  # capabilities of the old process, not defaults for its successor
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
@@ -3101,10 +3122,10 @@ class StrataEngine:
             logical = [r.view(now) for r in (self._clients or {}).values()]
             lanes = {r["lane"]: r for r in logical if r["lane"] is not None}
             # Older dynamic engines never report physical assignments.
-            if logical and not lanes and not self.info.get("strata_v2"):
+            if logical and not lanes and self.resident_count is None and not self.info.get("strata_v2"):
                 return [], logical
             slots = [{"slot": b, **lanes[b]} if b in lanes else {"slot": b, "state": "idle", "held_tokens": 0}
-                     for b in range(self.batch)]
+                     for b in range(self.batch if self.resident_count is None else self.resident_count)]
             return slots, logical
 
     def slots_view(self) -> list[dict]:
@@ -5018,10 +5039,22 @@ class Service:
     def has_mtp(self, val: bool | None) -> None:
         self._has_mtp = val
 
+    def _serving_slots(self) -> int:
+        resident = getattr(self.engine, "resident_count", None)
+        return resident if resident is not None else max(1, int(getattr(self.engine, "batch", 0) or 0))
+
+    def _admission_slots(self) -> int:
+        # Only explicit queue/key policies need a bound. Basing it on the current number
+        # of allocations would prevent the request that causes the next allocation.
+        info = getattr(self.engine, "info", None) or {}
+        if info.get("strata_v3"):
+            return info["batch_rows"]
+        return self._serving_slots()
+
     def admission_limit(self) -> int | None:
         if self.max_queue is None:
             return None
-        return max(1, int(getattr(self.engine, "batch", 0) or 0)) + self.max_queue
+        return self._admission_slots() + self.max_queue
 
     def _terminal_event_locked(self, request_id: str, event: str, outcome: str | None = None) -> None:
         """Append one redacted transition while holding status_lock; never include request content."""
@@ -5987,6 +6020,7 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
+        info = getattr(self.engine, "info", None) or {}
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
@@ -6007,7 +6041,7 @@ class Service:
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0)
-                if s.get("busy") and not (getattr(self.engine, "info", None) or {}).get("dynamic_prefix_cache") else None,
+                if s.get("busy") and not info.get("dynamic_prefix_cache") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
@@ -6017,9 +6051,12 @@ class Service:
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
                 running = len(self.live_reqs)
-            if (getattr(self.engine, "info", None) or {}).get("dynamic_kv_slots") and hasattr(self.engine, "dynamic_views"):
+            if info.get("dynamic_kv_slots") and hasattr(self.engine, "dynamic_views"):
                 slots, logical = self.engine.dynamic_views()
                 live["logical_requests"] = logical
+                if info.get("strata_v3"):
+                    par = len(slots)                    # same snapshot as the lane assignments
+                    live.update(resident_count=par, batch_rows=info["batch_rows"])
                 current = next((r for r in logical if r["request_id"] == s.get("request_id")), None)
                 if current is not None and s.get("busy"):
                     live["reused"] = current["reused"]
@@ -6046,7 +6083,9 @@ class Service:
                   # #4636: the engine process generation; a history record from an earlier one is from before a restart, so its
                   # KV cache is gone and the Context gauge must not show it as cached
                   "gen": getattr(self.engine, "gen", None),
-                  **dict(getattr(self.engine, "info", {}) or {})}
+                  **info}
+        if "resident_count" in live:
+            engine["resident_count"] = live["resident_count"]
         if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
             engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
@@ -6098,6 +6137,12 @@ class Service:
              t.get("tool_args_repaired", 0)),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
+        info = getattr(self.engine, "info", None) or {}
+        if info.get("strata_v3"):
+            rows += [
+                ("strata:live_batch_rows", "gauge", "Verification rows per step", info["batch_rows"]),
+                ("strata:live_resident_count", "gauge", "Allocated device request states", self._serving_slots()),
+            ]
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
         cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         rows += [
@@ -6136,8 +6181,7 @@ class Service:
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
-            # one request at a time (more wait their turn), or "parallel": N batch slots (#465)
-            "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+            "concurrency": {"serving": self._serving_slots(),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
@@ -8289,7 +8333,14 @@ def make_handler(svc: Service):
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
                     from strata_cli.client import normalize_legacy
-                    snapshot = normalize_legacy(svc.metrics(), svc.v1_status())
+                    metrics, status = svc.metrics(), svc.v1_status()
+                    live = metrics["live"]
+                    if "resident_count" in live:
+                        # The engine may have grown again between the two snapshots.
+                        status["concurrency"]["serving"] = live["resident_count"]
+                    snapshot = normalize_legacy(metrics, status)
+                    if "resident_count" in live:
+                        snapshot["work"].update(resident_count=live["resident_count"], batch_rows=live["batch_rows"])
                     snapshot["source"] = "server-v1"
                     snapshot["work"]["slots_requested"] = getattr(svc, "requested_slots", None)
                     # Keep /metrics' established slot shape intact; enrich only this versioned contract.
@@ -8883,7 +8934,7 @@ def make_handler(svc: Service):
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
-                     "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
+                     "total_slots": svc._serving_slots(),
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
@@ -10611,9 +10662,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.api_key = preflight_api_key
     # #5004 (the config's "api_keys"): keys with their own admission limits.  They are keys the server accepts,
     # so they join the accepted set before the telemetry-key clash check below sees it.  The reservations are
-    # sanity-checked against the "parallel" asked for here; KeyLimits follows the engine's own batch after that.
+    # checked against the requested parallelism, or V3's row budget. KeyLimits follows the running engine.
     par = a.parallel if getattr(a, "parallel", None) is not None else cfg.get("parallel")
     key_slots = par if isinstance(par, int) and not isinstance(par, bool) and par >= 1 else 1
+    if getattr(svc.engine, "resident_count", None) is not None:
+        key_slots = svc._admission_slots()
     try:
         key_policies = api_key_limits_of(cfg.get("api_keys"), key_slots)
     except ValueError as e:
@@ -10624,7 +10677,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         merged = key_list(svc.api_key)
         merged += [p["key"] for p in key_policies if p["key"] not in merged]
         svc.api_key = merged
-        svc.key_limits = KeyLimits(key_policies, lambda: max(1, int(getattr(svc.engine, "batch", 0) or 0)))
+        svc.key_limits = KeyLimits(key_policies, svc._admission_slots)
         print(f"[strata] api_keys: {len(key_policies)} key(s) with their own limits "
               f"({', '.join(p['name'] for p in key_policies)}); GET /status shows what each holds", flush=True)
     try:

@@ -91,8 +91,20 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups gro
     gdn_conv_l2_body(blockIdx.x, t, groups.conv[g], qkv + off, w, h + off, C, qk_heads, eps, 0, commit);
 }
 
-__global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
-                                       const int32_t* __restrict__ n_keep) {
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(S) gdn_conv_l2_requests_kernel(const GdnRequest* runs, uint64_t conv_offset,
+                                                                 const float* qkv, const float* w, float* h, int C,
+                                                                 int qk_heads, float eps, bool commit) {
+    const GdnRequest run = runs[blockIdx.y];
+    const int t = (int) blockIdx.z;
+    if (t >= run.ntok) return;
+    const size_t off = (size_t) run.first * C;
+    gdn_conv_l2_body(blockIdx.x, t, run.state + conv_offset, qkv + off, w, h + off, C, qk_heads, eps, 0, commit);
+}
+#endif
+
+__device__ __forceinline__ void gdn_conv_commit_body(float* __restrict__ hist, const float* __restrict__ qkv, int C,
+                                                     const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int n = *n_keep;
@@ -106,6 +118,11 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3] = seq[0];
     hist[c * 3 + 1] = seq[1];
     hist[c * 3 + 2] = seq[2];
+}
+
+__global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
+                                       const int32_t* __restrict__ n_keep) {
+    gdn_conv_commit_body(hist, qkv, C, n_keep);
 }
 
 // `fast` of gdn_ab_body: bit 0 = STRATA_SMALL_UNR bit 1 (gdn_ab_fast).  The q4_lite 2048-wide read (STRATA_Q4_OPT) takes it on CUDA, as before.  A
@@ -303,22 +320,28 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
 __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
                                               long long qkv_stride, int C, const int32_t* __restrict__ n_keep) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const int n = *n_keep;
-    if (n <= 0) return;
-    float* hist = hist0 + (long long) blockIdx.y * hist_stride;
-    const float* qkv = qkv0 + (long long) blockIdx.y * qkv_stride;
-    float seq[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = n + j;          // the last three of [hist(3) | x_0..x_{n-1}]
-        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
-    }
-    hist[c * 3] = seq[0];
-    hist[c * 3 + 1] = seq[1];
-    hist[c * 3 + 2] = seq[2];
+    gdn_conv_commit_body(hist0 + (long long) blockIdx.y * hist_stride, qkv0 + (long long) blockIdx.y * qkv_stride, C, n_keep);
 }
+
+#if !defined(__HIPCC__)
+__global__ void gdn_conv_commit_requests_kernel(const GdnRequest* runs, uint64_t state_stride, uint64_t conv_offset,
+                                                int rows, const float* qkv, int C) {
+    const GdnRequest run = runs[blockIdx.y];
+    const size_t l = blockIdx.z;
+    gdn_conv_commit_body(run.state + l * state_stride + conv_offset, qkv + (l * rows + run.first) * C, C, run.keep);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_requests_kernel(
+        const GdnRequest* runs, uint64_t state_stride, int layers, int rows, const float* h, const float* gate,
+        const float* beta, int C, int h_k, int h_v) {
+    // The original state-only kernel owns grid.x and grid.y (heads and column tiles).
+    const GdnRequest run = runs[blockIdx.z / layers];
+    const size_t l = blockIdx.z % layers;
+    const size_t row = l * rows + run.first;
+    gdn_step_commit_body(run.state + l * state_stride, h + row * C, C, gate + row * h_v, beta + row * h_v,
+                         h_k, h_v, *run.keep);
+}
+#endif
 
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
@@ -377,7 +400,13 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
     if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);   // #606: clamped (the QFUSE path bypassed the finite helper)
 }
 
-template <bool ALL_OUT, bool Q>
+struct GdnRequestLayer {
+    const GdnRequest* runs;
+    uint64_t offset;
+    int n;
+};
+
+template <bool ALL_OUT, bool Q, typename Groups = GdnGroups>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -386,18 +415,28 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) {
+                                                                     GdnQ81* __restrict__ xq, Groups grp = {}) {
     if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
-        const int gi = blockIdx.y, f = grp.first[gi];
-        state = grp.state[gi];
+        const int gi = blockIdx.y;
+        int f;
+        if constexpr (std::is_same_v<Groups, GdnRequestLayer>) {
+            const GdnRequest run = grp.runs[gi];
+            state = run.state + grp.offset;
+            f = run.first;
+            T = run.ntok;
+            n_keep = ALL_OUT ? nullptr : run.keep;
+        } else {
+            state = grp.state[gi];
+            f = grp.first[gi];
+            T = grp.ntok[gi];
+            n_keep = grp.keep[gi];
+        }
         hbuf += (size_t) f * C;
         gate += (size_t) f * h_v;
         beta += (size_t) f * h_v;
         z += (size_t) f * S * h_v;
         y += (size_t) f * S * h_v;
         if constexpr (ALL_OUT && Q) xq += (size_t) f * (size_t) (S * h_v / 32);
-        T = grp.ntok[gi];
-        n_keep = grp.keep[gi];
     }
     __shared__ float sk[2][S], sq[2][S];
     __shared__ float red_kv[RG][S];
@@ -1848,6 +1887,44 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 }
 
 #if !defined(__HIPCC__)
+void gdn_conv_l2_requests(GdnRequests requests, uint64_t conv_offset, const float* qkv, const float* conv_w,
+                          float* h, int channels, int qk_heads, float eps, bool commit, void* stream) {
+    const dim3 grid((unsigned) (channels / S), (unsigned) requests.n, (unsigned) requests.max_ntok);
+    gdn_conv_l2_requests_kernel<<<grid, S, 0, (cudaStream_t) stream>>>(
+        requests.runs, conv_offset, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check("gdn_conv_l2_requests");
+}
+
+void gdn_step_norm_requests(GdnRequests requests, uint64_t state_offset, const float* h, int channels,
+                            const float* gate, const float* beta, const float* z, const float* gamma,
+                            float eps, float* y, int h_k, int h_v, bool commit, void* stream, void* xq_out) {
+    const dim3 grid((unsigned) h_v, (unsigned) requests.n), block(S, RG);
+    const GdnRequestLayer layer{requests.runs, state_offset, requests.n};
+    if (commit)
+        gdn_step_norm_multi_kernel<false, false><<<grid, block, 0, (cudaStream_t) stream>>>(
+            nullptr, h, channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, layer);
+    else if (xq_out)
+        gdn_step_norm_multi_kernel<true, true><<<grid, block, 0, (cudaStream_t) stream>>>(
+            nullptr, h, channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, (GdnQ81*) xq_out, layer);
+    else
+        gdn_step_norm_multi_kernel<true, false><<<grid, block, 0, (cudaStream_t) stream>>>(
+            nullptr, h, channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, layer);
+    check("gdn_step_norm_requests");
+}
+
+void gdn_commit_requests(GdnRequests requests, uint64_t state_stride, uint64_t conv_offset, int layers, int rows,
+                         const float* qkv, const float* h, const float* gate, const float* beta, int channels,
+                         int h_k, int h_v, void* stream) {
+    const dim3 conv((unsigned) ((channels + 255) / 256), (unsigned) requests.n, (unsigned) layers);
+    gdn_conv_commit_requests_kernel<<<conv, 256, 0, (cudaStream_t) stream>>>(
+        requests.runs, state_stride, conv_offset, rows, qkv, channels);
+    check("gdn_conv_commit_requests");
+    const dim3 step((unsigned) h_v, 4u, (unsigned) (requests.n * layers));
+    gdn_step_commit_requests_kernel<<<step, dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        requests.runs, state_stride, layers, rows, h, gate, beta, channels, h_k, h_v);
+    check("gdn_step_commit_requests");
+}
+
 void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
         const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
@@ -1878,7 +1955,8 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
         std::exit(1);
     }
     for (int i = 0; i < groups.n; ++i)
-        if (!groups.state[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT || (commit && !groups.keep[i])) {
+        if (!groups.state[i] || groups.first[i] < 0 || groups.ntok[i] < 1 ||
+            groups.first[i] > kVerifyMaxT - groups.ntok[i] || (commit && !groups.keep[i])) {
             std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
             std::exit(1);
         }
@@ -1906,7 +1984,7 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
         std::exit(1);
     }
     for (int i = 0; i < groups.n; ++i)
-        if (!groups.state[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT) {
+        if (!groups.state[i] || groups.first[i] < 0 || groups.ntok[i] < 1 || groups.first[i] > kVerifyMaxT - groups.ntok[i]) {
             std::fprintf(stderr, "gdn_step_norm_groups_q8: invalid group %d\n", i);
             std::exit(1);
         }

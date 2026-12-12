@@ -3141,7 +3141,7 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
             const char* v = std::getenv(name);
             return v && std::strcmp(v, "1") == 0;
         };
-        return on("STRATA_V2") && on("STRATA_V2_QSA_SCAN") && on("STRATA_BATCH_QSA_STREAM_OPT");
+        return (on("STRATA_V2") || on("STRATA_V3")) && on("STRATA_V2_QSA_SCAN") && on("STRATA_BATCH_QSA_STREAM_OPT");
     }();
     if (scan && groups.ng == 2 && groups.first[0] == 0 && groups.first[1] == groups.ntok[0] &&
         groups.ntok[0] + groups.ntok[1] <= MQ && s.page_size == R && groups.n_chunks > 0 &&

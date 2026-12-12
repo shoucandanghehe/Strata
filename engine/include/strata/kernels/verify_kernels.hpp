@@ -30,6 +30,27 @@ inline constexpr int kVerifyMaxT = kWindowMaxT;
 /// Batch and pipelined windows stay at kVerifyMaxT.
 inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT : 2 * kVerifyMaxT;
 
+/// CUDA V3. One device entry per contiguous run of request rows. The window and its
+/// commit see the same table; only *keep changes after verification.
+struct GdnRequest {
+    float* state;          ///< first GDN layer, with its conv history following the recurrence
+    const int32_t* keep;   ///< device prefix length (one for a self-committing window)
+    int first, ntok;
+};
+struct GdnRequests {
+    GdnRequest* runs = nullptr;
+    int n = 0, max_ntok = 0;
+};
+void gdn_conv_l2_requests(GdnRequests requests, uint64_t conv_offset, const float* qkv, const float* conv_w,
+                          float* h, int channels, int qk_heads, float eps, bool commit, void* stream);
+void gdn_step_norm_requests(GdnRequests requests, uint64_t state_offset, const float* h, int channels,
+                            const float* gate, const float* beta, const float* z, const float* gamma,
+                            float eps, float* y, int h_k, int h_v, bool commit, void* stream, void* xq_out);
+/// Replay accepted prefixes across all layers. Stride and offsets are in floats, rows per layer in tokens.
+void gdn_commit_requests(GdnRequests requests, uint64_t state_stride, uint64_t conv_offset, int layers, int rows,
+                         const float* qkv, const float* h, const float* gate, const float* beta, int channels,
+                         int h_k, int h_v, void* stream);
+
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
 /// `fused_gdn_conv_l2` per token.

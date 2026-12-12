@@ -38,6 +38,13 @@ int main() {
     {
         using namespace strata::program;
         ContinuousBatch plan;
+        check(plan.window_rows(1, 64, 8) == 8 && plan.window_rows(2, 64, 8) == 8,
+              "light traffic keeps the single-stream draft budget");
+        for (int width : {16, 32, 64})
+            check(plan.window_rows(width, 64, 8) == width,
+                  "independent requests expand the window past the draft budget");
+        check(plan.window_rows(16, 8, 8) == 8 && plan.window_rows(3, 32, 16) == 16,
+              "the verifier cap bounds busy turns and extra rows remain available under light load");
         plan.chunk_text = true;
         plan.short_read = 64;
         std::vector<BSlot> lanes(2);

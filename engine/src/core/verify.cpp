@@ -1892,6 +1892,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    if (batch_rec_ && gdn_requests_.runs) {
+        const cudaError_t status = cudaMemcpyAsync(gdn_requests_.runs, h_gdn_runs_,
+            (size_t) gdn_requests_.n * sizeof(GdnRequest), cudaMemcpyHostToDevice, cs);
+        if (status != cudaSuccess) {
+            err = std::string("verify: staging GDN requests: ") + cudaGetErrorString(status);
+            return false;
+        }
+    }
     if (tree_rec_) {
         copy_i32_from_mapped(d_tree_parent_, m_tree_parent_, 2 * strata::spec::TreePlan::kMaxT, cs);
         copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_tree_anc_),
@@ -2352,6 +2360,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (batch_rec_ && gdn_requests_.runs) {
+                    gdn_conv_l2_requests(gdn_requests_, (uint64_t) (conv - ss.gdn_state), qkv, (const float*) wc->data,
+                                         hb, (int) C, (int) (2 * HK), EPS, keep_rows, cs);
+                } else
                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
                     for (int t = tb; t < te;) {
@@ -2445,7 +2457,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 // the recurrence from the untouched state over tokens [0, te); parallel across up to kVerifyMaxT slot runs!
                 int n_gdn_grp = 0;
-                if (batch_rec_ && g_batch_gdn_groups) {
+                if (batch_rec_ && !gdn_requests_.runs && g_batch_gdn_groups) {
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -2453,6 +2465,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 bool gdn_q_done = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (batch_rec_ && gdn_requests_.runs) {
+                    gdn_q_done = g_qfuse() && !keep_rows;
+                    gdn_step_norm_requests(gdn_requests_, (uint64_t) (state - ss.gdn_state), hb, (int) C,
+                                           gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV,
+                                           keep_rows, cs, gdn_q_done ? (void*) xq_ : nullptr);
+                } else
+#endif
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
@@ -2826,15 +2846,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (rows_ok) {
-                            strata::kernels::QsaScoreRows sr;
-                            sr.n = n_rows;
-                            for (int t = tb; t < te; ++t) {
-                                const QsaState& sx = slot_ss(t).qsa_states[qi];
-                                sr.pooled[t - tb] = sx.idx_pooled;
-                                sr.dead[t - tb] = sx.idx_dead;
+                            // The attention descriptor holds up to 16 rows, the score descriptor only eight.
+                            for (int first = tb; first < te;) {
+                                QsaScoreRows sr;
+                                sr.n = std::min(te - first, (int) std::size(sr.pooled));
+                                for (int i = 0; i < sr.n; ++i) {
+                                    const QsaState& sx = slot_ss(first + i).qsa_states[qi];
+                                    sr.pooled[i] = sx.idx_pooled;
+                                    sr.dead[i] = sx.idx_dead;
+                                }
+                                qsa_block_scores_rows(sr, qidx_ + first * IQ * ID, step_ + first * kStepCount, sr.n,
+                                                      max_blocks_, s, scores_ + (size_t) first * max_blocks_, ns);
+                                first += sr.n;
                             }
-                            qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows,
-                                                  max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
                             qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
                                            max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
                             return;
@@ -3676,7 +3700,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
-                native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                // A resident plan has one group per distinct expert, but still n*K output rows.
+                const int64_t group_cap = v3_requests_ && ar_on() ? std::min(cap, NE) : cap;
+                native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, group_cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {
                 moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
@@ -4884,8 +4910,8 @@ static uint32_t metal_scan_rows(void* metal, int T, int64_t n_vocab) {
     return mask;
 }
 // fold a scan's rows into the note_nonfinite fact (the first flagged row wins, as the CUDA mask reads it)
-static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
-                                 uint32_t& mask_out, int& row_out, int64_t& pos_out) {
+static inline void metal_fold_nf(uint64_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
+                                 uint64_t& mask_out, int& row_out, int64_t& pos_out) {
     if (scan == 0) return;
     mask_out |= scan;
     row_out = -1;
@@ -6055,10 +6081,62 @@ bool Verifier::wait_commit(std::string& err) {
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
+bool Verifier::valid_slot(const SessionState* x, std::string& err) const {
+    if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
+        x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
+        err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+        return false;
+    }
+    return true;
+}
+
+void Verifier::enable_v3_requests() {
+    enable_v2_batch_graphs();
+    v3_requests_ = v2_batch_graphs_;
+}
+
+bool Verifier::append_request(SessionState& session, std::string& err) {
+    if (!v3_requests_ || !arena_b_) { err = "verify: append_request requires V3 and init_slots"; return false; }
+    if (n_slots() >= strata::kernels::kBatchMaxSlots) { err = "verify: V3 request table full"; return false; }
+    if (!valid_slot(&session, err)) return false;
+    if (session.gdn_alloc != ss_->gdn_alloc || session.qsa_alloc != ss_->qsa_alloc ||
+        (session.gdn_alloc && !session.gdn_state) || (session.qsa_alloc && !session.qsa_states) ||
+        (ss_->ple_hist && !session.ple_hist)) {
+        err = "verify: incomplete V3 request state";
+        return false;
+    }
+    auto aliases = [&](const SessionState* x) {
+        return x == &session || (session.gdn_state && x->gdn_state == session.gdn_state) ||
+               (session.qsa_states && x->qsa_states == session.qsa_states) ||
+               (session.ple_hist && x->ple_hist == session.ple_hist);
+    };
+    if (aliases(ss_) || std::any_of(slots_.begin(), slots_.end(), aliases)) {
+        err = "verify: V3 requires independent request states";
+        return false;
+    }
+#if !defined(STRATA_USE_HIP)
+    if (batch_gdn_deferred_on()) {
+        const OnDevice on_device(device_);
+        if (!session.init_gdn_deferred(*g_, device_, err)) return false;
+    }
+#endif
+    slots_.push_back(&session);
+    slot_sp_.push_back(sampling_);
+    slot_sp_.back().logit_bias = nullptr;
+    slot_bias_dev_.push_back(nullptr);
+    slot_tail_.emplace_back();
+    return true;
+}
+
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
-    if (slots.empty()) {
+    if (v3_requests_ && (next_ || lb_ != 0 || le_ != g_->n_layers || slots.size() > strata::kernels::kBatchMaxSlots)) {
+        err = "verify: V3 requires a single stage and at most " +
+              std::to_string(strata::kernels::kBatchMaxSlots) + " initial requests";
+        return false;
+    }
+    if (!v3_requests_ && slots.empty()) {
         err = "verify: init_slots needs at least one session";
         return false;
     }
@@ -6068,13 +6146,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
 #endif
-    for (SessionState* x : slots) {
-        if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
-            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
-            err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
-            return false;
-        }
-    }
+    if (!v3_requests_)
+        for (SessionState* x : slots)
+            if (!valid_slot(x, err)) return false;
 #if defined(STRATA_GPU_METAL)
     // the Metal window keeps each slot's running state itself (metal/src/engine/window.cpp): none of the CUDA batch buffers
     slots_ = slots;
@@ -6089,7 +6163,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 #endif
 #if !defined(STRATA_USE_HIP)
-    if (batch_gdn_deferred_on()) {
+    if (!v3_requests_ && batch_gdn_deferred_on()) {
         for (size_t i = 0; i < slots.size(); ++i) {
             for (size_t j = 0; j < i; ++j)
                 if (slots[i] == slots[j] || (slots[i]->gdn_alloc > 0 && slots[i]->gdn_state == slots[j]->gdn_state)) {
@@ -6106,35 +6180,55 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
-    const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
+    const int64_t S = v3_requests_ ? strata::kernels::kBatchMaxSlots : (int64_t) slots.size(), CB = 2 + max_t_;
+    // The opt-in deferred recurrence owns additional state baked into its graphs. Keep its existing binding path.
+    const size_t run_bytes = v3_requests_ && !batch_gdn_deferred_on() && ss_->gdn_alloc
+        ? S * sizeof(strata::kernels::GdnRequest) : 0;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
     void* d = nullptr;
-    if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
+    if (!mapped((size_t) (S * CB * 4 + 16) + run_bytes, (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
         return false;
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    if (cudaMalloc(&d, a + run_bytes + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
     arena_b_ = d;
     commitb_ = (int32_t*) d;
-    tail_snap_b_ = (float*) ((uint8_t*) d + a);
-    slots_ = slots;
-    slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
-    slot_bias_dev_.assign(slots.size(), nullptr);
-    slot_tail_.assign(slots.size(), {});
-    std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
-                 (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
-    if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
+    tail_snap_b_ = (float*) ((uint8_t*) d + a + run_bytes);
+    if (v3_requests_) {
+        if (run_bytes) {
+            h_gdn_runs_ = reinterpret_cast<strata::kernels::GdnRequest*>(h_commitb_ + S * CB);
+            gdn_requests_.runs = reinterpret_cast<strata::kernels::GdnRequest*>((uint8_t*) d + a);
+        }
+        slots_.reserve(S);
+        slot_sp_.reserve(S);
+        slot_bias_dev_.reserve(S);
+        slot_tail_.reserve(S);
+        for (SessionState* x : slots) {
+            if (!x) { err = "verify: missing V3 request session"; return false; }
+            if (!append_request(*x, err)) return false;
+        }
+        std::fprintf(stderr, "strata verify: V3 %zu initial requests, %lld request entries, up to %d batch rows\n",
+                     slots.size(), (long long) S, std::min(max_t_, strata::kernels::kVerifyMaxT));
+    } else {
+        slots_ = slots;
+        slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
+        slot_bias_dev_.assign(slots.size(), nullptr);
+        slot_tail_.assign(slots.size(), {});
+        std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
+                     (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
+    }
+    if (g_batch_attn_rows || g_batch_gdn_groups || gdn_requests_.runs) {
         bool streamed = false;   // a slot whose KV streams (kv_mode 1) keeps the per-row attention launches
         for (const SessionState* x : slots)
             for (int64_t j = 0; j < x->qsa_alloc && !streamed; ++j)
                 streamed = x->qsa_states[x->qsa_ord0 + j].kv_mode == 1;
         std::fprintf(stderr, "strata verify: batch rows in one launch: attention %s (STRATA_BATCH_ATTN_ROWS), "
                      "GDN %s (STRATA_BATCH_GDN_GROUPS)%s\n", g_batch_attn_rows ? "on" : "off",
-                     g_batch_gdn_groups ? "on" : "off",
+                     gdn_requests_.runs ? "request table" : g_batch_gdn_groups ? "on" : "off",
                      g_batch_attn_rows && streamed ? "; the KV streams (--kv-resident), so attention keeps one launch "
                                                      "per row" : "");
     }
@@ -6160,6 +6254,13 @@ void Verifier::enable_v2_batch_graphs() {
 Verifier::BatchGraphs::~BatchGraphs() {
     if (window) cudaGraphExecDestroy(window);
     if (commit) cudaGraphExecDestroy(commit);
+    if (gdn_commit) cudaGraphExecDestroy(gdn_commit);
+}
+
+cudaError_t Verifier::BatchGraphs::launch_commit(cudaStream_t stream) const {
+    // The first graph copies accepted lengths before the independent GDN replay consumes them.
+    const cudaError_t status = cudaGraphLaunch(commit, stream);
+    return status == cudaSuccess && gdn_commit ? cudaGraphLaunch(gdn_commit, stream) : status;
 }
 
 bool Verifier::bind_batch_graph(cudaGraphExec_t& exec, cudaGraph_t graph, const char* what, std::string& err) {
@@ -6221,6 +6322,36 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, cudaGraphExec_t&
     return true;
 }
 
+bool Verifier::capture_gdn_commit(cudaGraphExec_t& exec, std::string& err) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // Only the number of runs enters the grid. The device table supplies each run's current
+    // state, first row and acceptance pointer, so QSA/PLE rebindings never recapture this graph.
+    const ModelGeometry& g = *g_;
+    const uint64_t conv = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t stride = conv + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin GDN request commit capture failed";
+        return false;
+    }
+    strata::kernels::gdn_commit_requests(gdn_requests_, stride, conv, (int) g.n_gdn_layers(), max_t_,
+        qkv_L_, h_L_, gate_L_, beta_L_, (int) g.ssm_conv_channels, (int) g.ssm_k_heads, (int) g.ssm_v_heads, cs_);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t status = cudaStreamEndCapture(cs_, &graph);
+    if (status != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("verify: GDN request commit capture: ") + cudaGetErrorString(status);
+        return false;
+    }
+    const bool made = instantiate_evicting(exec, graph, batch_key_, "verify: GDN request commit: ", err);
+    cudaGraphDestroy(graph);
+    return made;
+#else
+    (void) exec;
+    err = "verify: GDN request commit requires CUDA";
+    return false;
+#endif
+}
+
 bool Verifier::capture_commit_batch(const int* rows, int S, cudaGraphExec_t& cex, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -6245,6 +6376,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, cudaGraphExec_t& cex
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                if (gdn_requests_.runs) continue;   // separate, shape-only GDN commit
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: commit all slot runs (up to kVerifyMaxT groups, any multi-token width!) in ONE launch!
@@ -6585,6 +6717,18 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     return true;
 }
 
+bool Verifier::make_request_room(uint64_t bytes, std::string& err) {
+    for (;;) {
+        size_t free = 0, total = 0;
+        const auto status = cudaMemGetInfo(&free, &total);
+        if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
+        if (free >= bytes) return true;
+        // Keep the current cohort's graph when the new request still won't fit.
+        bool evicted = false;
+        if (!evict_batch_graph(batch_key_, evicted, err) || !evicted) return false;
+    }
+}
+
 bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     dropped = 0;
     if (prelaunched_ != 0) {
@@ -6835,6 +6979,26 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+    // Each request owns a contiguous run. The default commit keeps every row; speculation
+    // can later shorten *keep without replacing the table used by the window.
+    const int64_t CB = 2 + max_t_;
+    const bool self_commit = batch_self_commits(rows, S);
+    gdn_requests_.n = gdn_requests_.max_ntok = 0;
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && rows[t] == rows[first]) ++t;
+        const size_t slot = (size_t) rows[first];
+        if (h_gdn_runs_) {
+            h_gdn_runs_[gdn_requests_.n++] = {slots_[slot]->gdn_state, self_commit ? one_ : commitb_ + slot * CB,
+                                             first, t - first};
+            gdn_requests_.max_ntok = std::max(gdn_requests_.max_ntok, t - first);
+        }
+        int32_t* c = h_commitb_ + slot * CB;
+        c[0] = t - first;
+        c[1] = t - first - 1;
+        for (int64_t j = 0; j < max_t_; ++j)
+            c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
+    }
     refresh_ar();
     // A deferred pipeline may still need an earlier window's commit, so it always uses exact keys.
     // V2 run_slot_rows has joined the previous window and its asynchronous commit before rebinding.
@@ -6850,9 +7014,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     const bool rebind = by_shape && pair.window &&
                         !std::equal(rows, rows + S, pair.bound_rows.begin(), pair.bound_rows.end());
     const bool need_window = !pair.window || rebind;
-    const bool need_commit = (!pair.commit || rebind) && !staging_deferred_ && !batch_self_commits(rows, S);
+    const bool need_commit = (!pair.commit || rebind) && !staging_deferred_ && !self_commit;
     if ((need_window && !capture_batch(rows, S, hbase, pair.window, err)) ||
-        (need_commit && !capture_commit_batch(rows, S, pair.commit, err))) {
+        (need_commit && !capture_commit_batch(rows, S, pair.commit, err)) ||
+        (need_commit && gdn_requests_.runs && !pair.gdn_commit && !capture_gdn_commit(pair.gdn_commit, err))) {
         // Never leave a new window paired with the previous slots' commit (or vice versa).
         batch_graphs_.erase(batch_key_);
         return false;
@@ -6862,8 +7027,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         std::string list;
         for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
         if (by_shape)
-            std::fprintf(stderr, "strata verify: V2 batch graph %s over slots %s (%zu shapes kept)\n",
-                         rebind ? "rebind" : "capture", list.c_str(), batch_graphs_.size());
+            std::fprintf(stderr, "strata verify: %s batch graph %s over slots %s (%zu shapes kept)\n",
+                         v3_requests_ ? "V3" : "V2", rebind ? "rebind" : "capture", list.c_str(), batch_graphs_.size());
         else
             std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
     }
@@ -6897,18 +7062,6 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
         } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
-    }
-    // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
-    // decoding may change the prefix length after comparing the draft with these picks.
-    const int64_t CB = 2 + max_t_;
-    for (int t = 0; t < S;) {
-        const int first = t;
-        while (t < S && rows[t] == rows[first]) ++t;
-        int32_t* c = h_commitb_ + (size_t) rows[first] * CB;
-        c[0] = t - first;
-        c[1] = t - first - 1;
-        for (int64_t j = 0; j < max_t_; ++j)
-            c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
     }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -7172,7 +7325,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     if (need_sync) {   // (else the window has kept its rows)
         const auto it = batch_graphs_.find(batch_key_);
         if (it == batch_graphs_.end() || !it->second.commit) { err = "verify: missing batch commit graph"; return false; }
-        const cudaError_t le = cudaGraphLaunch(it->second.commit, cs_);
+        const cudaError_t le = it->second.launch_commit(cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         (void) cudaStreamQuery(cs_);   // kick the command buffer so commit overlaps immediately with drafting
     }
@@ -7376,7 +7529,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     const BatchGraphs& pair = batch_graphs_.at(batch_key_);
     cudaError_t le = cudaGraphLaunch(pair.window, cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(pair.commit, cs_);   // right behind it: every row is kept
+        le = pair.launch_commit(cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
@@ -7551,9 +7704,9 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 #endif
     if (h_nf_ != nullptr) {
         const volatile uint32_t* f = h_nf_;
-        for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
+        for (int t = 0; t < T; ++t)
             for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
+                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= uint64_t{1} << t; break; }
     }
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {

@@ -42,6 +42,9 @@ SR = "--slotread" in args
 DYN = "--dynamic-prefix-cache" in args
 VISION = "--dynamic-slot-vision" in args
 V2 = "--v2" in args
+V3 = "--v3" in args
+resident = fit
+lanes = {}
 blocked = {}
 with_lp = set()
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
@@ -61,6 +64,7 @@ print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_read=1" if SR or DYN else "") +
       (" dynamic_kv_slots=1 dynamic_prefix_cache=1" if DYN else "") +
       (" strata_v2=1" if V2 else "") +
+      (" strata_v3=1 batch_rows=64" if V3 else "") +
       (" slot_logprobs=1" if "--slot-logprobs" in args else "") +
       (" dynamic_slot_vision=1" if VISION else ""), flush=True)
 if "--fake-stage-plan" in args:
@@ -91,7 +95,7 @@ def window():        # one batch window: every active slot one token
         log.write("WINDOW " + " ".join(str(b) for b in sorted(active)) + "\n"); log.flush()
     for b in sorted(active):
         left, max_new, produced = active[b]
-        if b in blocked:
+        if b in blocked and not (V3 and produced == 0):
             if not Path(log.name + ".release").exists():
                 continue
             if blocked[b] and b != min(active):
@@ -123,6 +127,7 @@ def window():        # one batch window: every active slot one token
                   (f" reused={reuse} prompt_read={len(prompt_ids) - reuse}" if DYN else "") +
                   (f" drafts={2 * produced}:{produced}" if "--drafts" in args else ""), flush=True)
             del active[b]
+            lanes.pop(b, None)
         else:
             active[b] = [left, max_new, produced]
     if "--fake-batch-sample" in args and processed and not active:
@@ -149,6 +154,11 @@ while True:
         if V2:
             log.write(line + "\n"); log.flush()
         if b in active:
+            if V3:
+                print(f"BDONE {b} {active.pop(b)[2]} cancel 1.0", flush=True)
+                blocked.pop(b, None)
+                del lanes[b]
+                continue
             active[b][1] = 0
             stopped.add(b)
         continue
@@ -207,7 +217,20 @@ while True:
                     print(f"BT {slot} 89")
                 print(f"BDONE {slot} {n} pool 0.0 read=3.0", flush=True)
                 continue
-            if V2:
+            if V3:
+                lane = next(i for i in range(resident + 1) if i not in lanes.values())
+                if lane == resident:
+                    resident += 1
+                    print(f"BCAPACITY {resident}")
+                lanes[slot] = lane
+                print("BSTEP rows=1")
+                print(f"BREBIND {slot} 7 0 -1 lane={lane} reused=7 prompt_read=0")
+                print(f"POOL 8192 {8192 - resident * 1024} 0 " + ",".join(["1024"] * resident), flush=True)
+                if b"BLOCK-" in pb:
+                    toks = [pb.split(b"BLOCK-")[1][0], 257]
+                    blocked[slot] = None
+                    print(f"BPROGRESS {slot} 44 reused=7 prompt_read=37 read_ms=20", flush=True)
+            elif V2:
                 print(f"BREBIND {slot} 7 0 -1 lane=1 reused=7 prompt_read=0", flush=True)
                 if b"BLOCK-" in pb:
                     # Each prompt has its own reply; keep it in flight until the test releases the window.
@@ -834,8 +857,8 @@ class DynamicVision(FakeEngineCase):
 
 
 class DynamicClients(FakeEngineCase):
-    def start_dynamic(self):
-        self.start(2, more=("--dynamic-prefix-cache", "--v2"))
+    def start_dynamic(self, *flags):
+        self.start(2, more=("--dynamic-prefix-cache", "--v2", *flags))
         self.engine._model_eos_ids = {257}
         self.release = Path(str(self.log) + ".release")
 
@@ -919,22 +942,86 @@ class DynamicClients(FakeEngineCase):
         self.assertEqual(self.chat("decision", max_tokens=1, logprobs=True)["choices"][0]["message"]["content"], "o")
         self.assertIn("GEN None", self.log.read_text())
 
-    def test_http_disconnect_stops_only_the_quiet_client(self):
-        from serve.test_stream_ownership import wait_until
-        self.start_dynamic()
-        self.engine._next_client = 12345
+    def _stream_blocked(self):
         body = {"messages": [{"role": "user", "content": "BLOCK-C" + "z" * 256}],
                 "stream": True, "return_progress": True, "reasoning_effort": "none"}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
+        return urllib.request.urlopen(req, timeout=5)
+
+    def test_http_disconnect_stops_only_the_quiet_client(self):
+        from serve.test_stream_ownership import wait_until
+        self.start_dynamic()
+        self.engine._next_client = 12345
         try:
-            with urllib.request.urlopen(req, timeout=5) as response:
+            with self._stream_blocked() as response:
                 self.assertTrue(any(b'"prompt_progress"' in line for line in response))
             self.assertTrue(wait_until(lambda: "BSTOP 12345" in self.log.read_text().splitlines(), timeout=5))
             self.assertEqual(self.chat("another request")["choices"][0]["message"]["content"], "ok, done.")
         finally:
             self.release.touch()
         self.assertTrue(wait_until(lambda: not self.get("/metrics")["live"]["logical_requests"]))
+
+    def test_v3_grows_beyond_startup_slots_and_reuses_a_disconnected_lane(self):
+        from serve.test_prometheus import parse
+        from serve.test_stream_ownership import wait_until
+        self.start_dynamic("--v3")
+        self.svc.max_queue = 0
+        self.engine._next_client = 12345
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                pending = [pool.submit(self.chat, "BLOCK-" + x) for x in "DE"]
+                self.assertTrue(wait_until(lambda: len(self.get("/metrics")["live"]["logical_requests"]) == 2))
+                with self._stream_blocked() as response:
+                    self.assertTrue(any(b'"prompt_progress"' in line for line in response))
+                    self.assertTrue(wait_until(lambda: sum(s["state"] == "decoding" for s in
+                                                           self.get("/metrics")["live"]["slots"]) == 3))
+                    metrics = self.get("/metrics")
+                    live = metrics["live"]
+                    self.assertEqual((metrics["engine"]["batch_slots"], live["batch_rows"]), (2, 64))
+                    self.assertEqual((live["parallel"], live["resident_count"], live["running"],
+                                      live["outside_slots"]), (3, 3, 3, 0))
+                    self.assertEqual([(s["slot"], s["client"]) for s in live["slots"]],
+                                     [(0, 12345), (1, 12346), (2, 12347)])
+                    self.assertEqual(live["kv_pool"]["slots"], [1024] * 3)
+                    self.assertEqual([s["id"] for s in self.get("/slots") if s["is_processing"]], [0, 1, 2])
+                    self.assertEqual(self.get("/props")["total_slots"], 3)
+                    self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 3)
+                    work = self.get("/v1/telemetry")["work"]
+                    self.assertEqual((work["occupied_slots"], work["resident_count"], work["batch_rows"],
+                                      work["admission_limit"]), (3, 3, 64, 64))
+                    self.assertEqual({r["slot"] for r in work["requests"]}, {0, 1, 2})
+                    with urllib.request.urlopen(self.base + "/metrics?format=prometheus", timeout=5) as scrape:
+                        samples = parse(scrape.read().decode())
+                    label = f'model_name="{self.svc.model}"'
+                    self.assertEqual(samples["strata:live_slots", label + ',state="generating"'], 3)
+                    self.assertEqual(samples["strata:live_batch_rows", label], 64)
+                    self.assertEqual(samples["strata:live_resident_count", label], 3)
+                    with urllib.request.urlopen(self.base + "/metrics/prometheus", timeout=5) as scrape:
+                        self.assertIn(b"strata:live_resident_count 3\n", scrape.read())
+                    self.assertTrue(self.engine.lines.empty(), "diagnostic frames entered the control queue")
+                self.assertTrue(wait_until(lambda: "BSTOP 12347" in self.log.read_text().splitlines(), timeout=5))
+                self.assertTrue(wait_until(lambda: self.get("/metrics")["live"]["slots"][2]["state"] == "idle"))
+                self.assertEqual(self.chat("another request")["choices"][0]["message"]["content"], "ok, done.")
+            finally:
+                self.release.touch()
+            self.assertEqual([f.result()["choices"][0]["message"]["content"] for f in pending], ["D", "E"])
+        live = self.get("/metrics")["live"]
+        self.assertEqual((live["resident_count"], live["running"], live["logical_requests"]), (3, 0, []))
+        with fake_process(Path(self.tmp.name) / "fake_strata.py"):
+            self.engine.restart(tries=1)
+        live = self.get("/metrics")["live"]
+        self.assertEqual((live["resident_count"], len(live["slots"])), (2, 2))
+        self.assertNotIn("kv_pool", live)
+        self.engine.spawn[1].remove("--v3")
+        with fake_process(Path(self.tmp.name) / "fake_strata.py"):
+            self.engine.restart(tries=1)
+        metrics = self.get("/metrics")
+        self.assertEqual((len(metrics["live"]["slots"]), self.svc.admission_limit()), (2, 2))
+        self.assertNotIn("kv_pool", metrics["live"])
+        for key in ("strata_v3", "batch_rows", "resident_count"):
+            self.assertNotIn(key, metrics["engine"])
+            self.assertNotIn(key, metrics["live"])
 
     def test_restart_wakes_all_clients_and_reuses_ids_only_on_new_pipe(self):
         from serve.test_stream_ownership import wait_until

@@ -25,6 +25,10 @@
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include "ggml-cpu.h"
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && STRATA_VERIFY_MAX_T == 64
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/native_dense.hpp"
@@ -903,6 +907,125 @@ int check_load(const char* pack, const char* gguf) {
     return failures;
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && STRATA_VERIFY_MAX_T == 64
+// Replay the same graph with different expert populations. Compare every routed part and the
+// final reduction to independent one-token calls (no grouping across tokens in the reference).
+int check_wide_graph(const cpu::NativeFmt& f, const uint8_t* const data[], cudaStream_t s) {
+    using namespace strata::kernels;
+    constexpr int T = 64, K = 8, NE = 256, cap = T * K;
+    constexpr int ptr_off = (4 + cap + 1 + 2 * cap + 1) & ~1;
+    if (!route_and_plan_256x8_supported() || !native_expert_supported(f.gu_type, f.d_type, H, FF)) {
+        std::fprintf(stderr, "wide graph requires CUDA sm_70+, Q4_OPT and supported expert types\n");
+        return 1;
+    }
+    auto check = [](cudaError_t err) {
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "wide graph: %s\n", cudaGetErrorString(err));
+            std::exit(1);
+        }
+    };
+    const auto layout = native_expert_layout(f.gu_type, f.d_type, H, FF);
+    std::vector<uint8_t> blobs(NE * f.bytes);
+    int32_t resident[NE];
+    for (int i = 0; i < NE; ++i) {
+        resident[i] = NE - 1 - i;
+        uint8_t* b = blobs.data() + resident[i] * f.bytes;
+        std::memcpy(b, data[0] + i * f.up_off, f.up_off);
+        std::memcpy(b + f.up_off, data[1] + i * f.up_off, f.up_off);
+        std::memcpy(b + f.down_off, data[2] + i * (f.bytes - f.down_off), f.bytes - f.down_off);
+    }
+    uint8_t *cache, *xq, *scratch;
+    float *x, *logits, *weights, *parts, *out;
+    int32_t *res, *ids, *plan;
+    check(cudaMalloc(&cache, blobs.size()));
+    check(cudaMalloc(&res, sizeof resident));
+    check(cudaMalloc(&x, T * H * sizeof(float)));
+    check(cudaMalloc(&xq, T * H / 32 * 36));
+    check(cudaMalloc(&scratch, native_expert_scratch_bytes(cap, FF)));
+    check(cudaMalloc(&logits, T * NE * sizeof(float)));
+    check(cudaMalloc(&weights, cap * sizeof(float)));
+    check(cudaMalloc(&ids, cap * sizeof(int32_t)));
+    check(cudaMalloc(&plan, (ptr_off + 5 * cap + 16) * sizeof(int32_t)));
+    check(cudaMalloc(&parts, cap * H * sizeof(float)));
+    check(cudaMalloc(&out, T * H * sizeof(float)));
+    check(cudaMemcpy(cache, blobs.data(), blobs.size(), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(res, resident, sizeof resident, cudaMemcpyHostToDevice));
+    std::mt19937 rng(17);
+    std::normal_distribution<float> nd;
+    std::vector<float> activation(T * H);
+    for (auto& a : activation) a = nd(rng);
+    check(cudaMemcpy(x, activation.data(), activation.size() * sizeof(float), cudaMemcpyHostToDevice));
+    quantize_q8_1_rows(x, T, H, xq, s);
+    auto run = [&](int first, int n) {
+        route_and_plan_256x8(logits + first * NE, ids, weights, n, res, cache, nullptr, f.bytes, plan, cap, s);
+        auto* start = plan + 4;
+        auto* dst = start + cap + 1;
+        auto* ptr = reinterpret_cast<const unsigned long long*>(plan + ptr_off);
+        auto* p = parts + first * K * H;
+        native_expert_grouped(layout, ptr, start, plan, dst, dst + cap, std::min(n * K, NE), n * K,
+                              xq + first * H / 32 * 36, scratch, p, s);
+        native_moe_combine_multi(p, weights, x + first * H, out + first * H, H, K, n, s);
+    };
+    int failures = 0;
+    cudaEvent_t begin, end;
+    check(cudaEventCreate(&begin));
+    check(cudaEventCreate(&end));
+    for (int n : {16, 32, 33, 64}) {   // 33 is the first window with more routes than experts
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        run(0, n);
+        check(cudaStreamEndCapture(s, &graph));
+        check(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        check(cudaGraphDestroy(graph));
+        std::vector<float> scores(n * NE);
+        std::vector<float> ref(n * (K + 1) * H), got(ref.size());
+        auto read_result = [&](std::vector<float>& result) {
+            check(cudaStreamSynchronize(s));
+            check(cudaMemcpy(result.data(), parts, n * K * H * sizeof(float), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(result.data() + n * K * H, out, n * H * sizeof(float), cudaMemcpyDeviceToHost));
+        };
+        for (int pool : {K, 37, NE}) {
+            std::fill(scores.begin(), scores.end(), -10.f);
+            for (int t = 0; t < n; ++t)
+                for (int j = 0; j < K; ++j)
+                    scores[t * NE + (t * K + (j + t) % K) % pool] = 5.f - j * 0.25f;
+            check(cudaMemcpy(logits, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (int t = 0; t < n; ++t) run(t, 1);
+            read_result(ref);
+            if (std::all_of(ref.begin(), ref.begin() + n * K * H, [](float value) { return value == 0.f; })) {
+                std::fprintf(stderr, "wide graph: all reference expert parts are zero\n");
+                ++failures;
+            }
+            check(cudaMemsetAsync(parts, 0xff, n * K * H * sizeof(float), s));
+            check(cudaMemsetAsync(out, 0xff, n * H * sizeof(float), s));
+            check(cudaGraphLaunch(exec, s));
+            read_result(got);
+            int32_t counts[2];
+            check(cudaMemcpy(counts, plan, sizeof counts, cudaMemcpyDeviceToHost));
+            size_t diff = 0;
+            for (size_t i = 0; i < ref.size(); ++i)
+                diff += !std::isfinite(got[i]) || std::memcmp(&ref[i], &got[i], sizeof(float)) != 0;
+            failures += diff != 0 || counts[0] != std::min(pool, n * K) || counts[1] != n * K;
+            check(cudaEventRecord(begin, s));
+            for (int i = 0; i < 10; ++i) check(cudaGraphLaunch(exec, s));
+            check(cudaEventRecord(end, s));
+            check(cudaEventSynchronize(end));
+            float ms;
+            check(cudaEventElapsedTime(&ms, begin, end));
+            std::printf("wide graph %d/%d T=%d pool=%d groups=%d entries=%d diff=%zu/%zu %.2f us/replay\n",
+                        f.gu_type, f.d_type, n, pool, counts[0], counts[1], diff, ref.size(), ms * 100.f);
+        }
+        check(cudaGraphExecDestroy(exec));
+    }
+    check(cudaEventDestroy(begin));
+    check(cudaEventDestroy(end));
+    void* buffers[] = {cache, res, x, xq, scratch, logits, weights, ids, plan, parts, out};
+    for (void* p : buffers) check(cudaFree(p));
+    return failures;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -915,6 +1038,9 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("Q4KQ_PARITY_FF")) FF = std::atoll(e);
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && STRATA_VERIFY_MAX_T == 64
+                             "       native_expert_parity --wide-graph <model.gguf> [layer ...]\n"
+#endif
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
                              "       native_expert_parity --synthetic-hadamard GU/DOWN ...   (the same, Hadamard-folded: APR)\n"
                              "       native_expert_parity --q5_1-min\n"
@@ -990,10 +1116,18 @@ int main(int argc, char** argv) {
             if (bench) bench_decode(f, blob, arg, s);
         }
     } else {
-        const strata::GgufModel model(strata::gguf_split_paths(argv[1]));
+        int file = 1;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && STRATA_VERIFY_MAX_T == 64
+        if (mode == "--wide-graph") {
+            if (argc < 3) return 2;
+            H = 2048; FF = 512;
+            file = 2;
+        }
+#endif
+        const strata::GgufModel model(strata::gguf_split_paths(argv[file]));
         std::vector<int> layers;
-        for (int i = 2; i < argc; ++i) layers.push_back(std::atoi(argv[i]));
-        if (layers.empty()) layers = {0, 1, 2, 3, 20, 47};
+        for (int i = file + 1; i < argc; ++i) layers.push_back(std::atoi(argv[i]));
+        if (layers.empty()) layers = file == 2 ? std::vector<int>{0} : std::vector<int>{0, 1, 2, 3, 20, 47};
         for (int l : layers) {
             const strata::TensorInfo* t[3] = {};
             const uint8_t* data[3] = {};
@@ -1009,6 +1143,18 @@ int main(int argc, char** argv) {
             if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
                 std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
             }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && STRATA_VERIFY_MAX_T == 64
+            if (mode == "--wide-graph") {
+                if (t[0]->shape != std::vector<uint64_t>{2048, 512, 256} || t[1]->shape != t[0]->shape ||
+                    t[1]->type != t[0]->type || t[2]->shape != std::vector<uint64_t>{512, 2048, 256}) {
+                    std::fprintf(stderr, "layer %d: expected Qwen4-35B expert tensors\n", l);
+                    return 1;
+                }
+                std::printf("layer %d: %s/%s\n", l, t[0]->type_name(), t[2]->type_name());
+                failures += check_wide_graph(f, data, s);
+                continue;
+            }
+#endif
             std::vector<uint8_t> blob(f.bytes);
             std::memcpy(blob.data(), data[0] + (size_t) E * f.up_off, f.up_off);
             std::memcpy(blob.data() + f.up_off, data[1] + (size_t) E * f.up_off, f.up_off);

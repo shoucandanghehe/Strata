@@ -334,6 +334,84 @@ void conv_case(const std::vector<int>& ntok, bool commit) {
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// Replay the same graph on another set of requests. One request leaves, one joins, and
+// every continuing request changes row. Compare all states, including the idle request.
+void request_replay(int T, bool self_commit) {
+    constexpr int S = 128, hk = 2, hv = 4, C = (2 * hk + hv) * S, V = hv * S, layers = 2;
+    constexpr size_t conv = S * V, stride = conv + 3 * C;
+    const int width = self_commit ? 1 : 3, groups = T - width + 1;
+    const size_t count = (size_t) (groups + 1) * layers * stride;
+    std::mt19937 rng(217 + T);
+    auto data = [&](size_t n) {
+        std::vector<float> values(n);
+        std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+        for (auto& v : values) v = dist(rng);
+        return values;
+    };
+    const auto initial = data(count);
+    float *states = up(initial), *ref = up(initial);
+    float *qkv = up(data(layers * T * C)), *w = up(data(4 * C)), *gamma = up(data(S));
+    float *gate = up(data(layers * T * hv)), *beta = up(data(layers * T * hv)), *z = up(data(T * V));
+    float *h = up(data(layers * T * C)), *hr = up(data(layers * T * C));
+    float *y = up(data(layers * T * V)), *yr = up(data(layers * T * V));
+    std::vector<int32_t> prefix(groups + 1, 1);
+    if (!self_commit) prefix[0] = 2;
+    int32_t* keep = up(prefix);
+    k::GdnRequests requests{up(std::vector<k::GdnRequest>(groups)), groups, width};
+    k::GdnRequest* runs = nullptr;
+    const size_t bytes = groups * sizeof(*runs);
+    ck(cudaMallocHost(&runs, bytes), "request staging");
+    cudaStream_t stream;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "request stream");
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin request graph");
+    ck(cudaMemcpyAsync(requests.runs, runs, bytes, cudaMemcpyHostToDevice, stream), "stage requests");
+    for (int l = 0; l < layers; ++l) {
+        const int row = l * T;
+        k::gdn_conv_l2_requests(requests, l * stride + conv, qkv + row * C, w, h + row * C,
+                                C, 2 * hk, 1e-6f, self_commit, stream);
+        k::gdn_step_norm_requests(requests, l * stride, h + row * C, C, gate + row * hv, beta + row * hv,
+                                  z, gamma, 1e-6f, y + row * V, hk, hv, self_commit, stream, nullptr);
+    }
+    if (!self_commit)
+        k::gdn_commit_requests(requests, stride, conv, layers, T, qkv, h, gate, beta, C, hk, hv, stream);
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    ck(cudaStreamEndCapture(stream, &graph), "end request graph");
+    ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate request graph");
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < groups; ++i) {
+            const int slot = i + pass, first = i == 0 ? 0 : i + width - 1, n = i == 0 ? width : 1;
+            const size_t base = (size_t) slot * layers * stride;
+            runs[i] = {states + base, keep + slot, first, n};
+            for (int l = 0; l < layers; ++l) {
+                float* state = ref + base + l * stride;
+                const int row = l * T + first;
+                k::gdn_conv_l2_multi(state + conv, qkv + row * C, w, hr + row * C, C, 2 * hk, 1e-6f, n, stream);
+                k::gdn_step_norm_multi(state, hr + row * C, C, gate + row * hv, beta + row * hv, z + first * V,
+                                        gamma, 1e-6f, yr + row * V, hk, hv, n, nullptr, stream);
+                k::gdn_conv_commit(state + conv, qkv + row * C, C, keep + slot, stream);
+                k::gdn_step_norm_multi(state, hr + row * C, C, gate + row * hv, beta + row * hv, z + first * V,
+                                        gamma, 1e-6f, yr + row * V, hk, hv, n, keep + slot, stream, n);
+            }
+        }
+        ck(cudaGraphLaunch(exec, stream), "launch request graph");
+        ck(cudaStreamSynchronize(stream), "sync request graph");
+        auto same = [](float* a, float* b, size_t n) {
+            return std::memcmp(down(a, n).data(), down(b, n).data(), n * sizeof(float)) == 0;
+        };
+        char name[96];
+        std::snprintf(name, sizeof name, "GDN requests: %d rows, self-commit=%d, replay=%d", T, self_commit, pass);
+        report(name, same(h, hr, layers * T * C) && same(y, yr, layers * T * V) && same(states, ref, count));
+    }
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+    cudaFreeHost(runs);
+    cudaFree(requests.runs);
+    cudaFree(keep);
+    for (float* p : {states, ref, qkv, w, gamma, gate, beta, z, h, hr, y, yr}) cudaFree(p);
+}
+
 static void set_plan_fast_env(const char* val) {
 #ifdef _WIN32
     _putenv_s("STRATA_RESIDENT_PLAN_FAST", val ? val : "");
@@ -498,6 +576,10 @@ int main(int argc, char** argv) {
         conv_case(std::vector<int>(16, 1), true);
     }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    for (int rows : {8, 16, 32, 64}) if (rows <= k::kVerifyMaxT) {
+        request_replay(rows, false);
+        request_replay(rows, true);
+    }
     indexed_plan_boundaries();
     for (int t : {1, 8, 32, 64}) if (t <= k::kVerifyMaxT)
         for (int k : {8, 10}) if (t * k <= max_plan_entries)

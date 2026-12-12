@@ -154,6 +154,11 @@ inline int64_t backed_extent(int64_t end, int64_t chunk, int64_t context) {
 // cost follows context growth; an idle GPU always takes the full prefill chunk.
 class ContinuousBatch {
 public:
+    // Reserve one base row per ready request before offering space to the
+    // drafter. Overflow rotates on the next window without moving any state.
+    static int window_rows(int ready, int capacity, int speculative_budget) {
+        return std::min(capacity, std::max(ready, speculative_budget));
+    }
     bool bulk(const BSlot& request) const {
         return request.rd_on && request.rd_at < request.rd.size() &&
             (request.vision || (chunk_text && (int64_t) (request.rd.size() - request.rd_at) > short_read));

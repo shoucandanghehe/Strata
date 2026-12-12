@@ -79,7 +79,7 @@ static uint64_t ple_hist_bytes() {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
-                       bool borrow_rope, bool elastic_qsa) {
+                       bool borrow_rope, bool elastic_qsa, bool window_only) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     if (elastic_qsa && (g.qsa_interval <= 0 || layer_hi / g.qsa_interval <= layer_lo / g.qsa_interval ||
@@ -97,14 +97,14 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
 #endif
     uint64_t n = 0;
-    n += gdn_buffers_bytes(g);
+    if (!window_only) n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K). A borrowing
     // session carries none.
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, !borrow_rope, 0, elastic_qsa) +
              (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, elastic_qsa);
-    n += qsa_buffers_bytes(g, max_cells);
+    if (!window_only) n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
@@ -112,7 +112,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi, const QsaState* share_rope, bool elastic_qsa) {
+                      int64_t layer_lo, int64_t layer_hi, const QsaState* share_rope, bool elastic_qsa, bool window_only) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     std::shared_ptr<SessionQsaResidency> residency;
@@ -162,7 +162,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
 #endif
 
-    gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+    if (!window_only) gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
@@ -181,7 +181,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
 #endif
     if (residency) residency->layers = std::make_unique<QsaDeviceResidency[]>((size_t) s.qsa_alloc);
-    s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
+    if (!window_only) s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
@@ -206,7 +206,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             return 0;
         }
     }
-    qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
+    if (!window_only) qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
     moe_buffers_init(g, k, s.moe_arena, s.moe);

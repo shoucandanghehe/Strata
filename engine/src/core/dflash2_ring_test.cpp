@@ -12,8 +12,10 @@
 //   5 evicted    : a stash too small to keep A: the resume is cold (missing rows reported, *cold set)
 //   6 runtime    : move committed state and wrapped deferred taps to a clone with an existing draft graph
 //   7 pair       : two-slot graphs against independent slot graphs, including a changed row split on replay and log rebuild
+//   8 group      : uneven context-only ranges on three slots, then a solo draft without replay or deferred taps
 // Exit 0 when every assertion holds.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -204,6 +206,94 @@ bool pair_test(Dflash2Drafter& a, Dflash2Drafter& b, float* dev, std::string& er
     }
     return true;
 }
+
+bool group_test(Dflash2Drafter& a, Dflash2Drafter& b, float* dev, std::string& err) {
+    using D = Dflash2Drafter;
+    constexpr int T = strata::kernels::kWindowMaxT;
+    std::printf("8 context group (three slots, up to %d rows, back to one slot)\n", T);
+    D c;
+    if (!c.clone_alloc(b, err) || !c.clone_bind(b, err)) return false;  // a clone of an already active clone
+    check(!c.clone_alloc(b, err) && !c.clone_bind(b, err), "cannot overwrite a live clone's allocations or binding");
+    err.clear();
+    D* slots[] = {&a, &b, &c};
+    D refs[3];
+    const int64_t start[] = {0, D::kRing - 1, (1 << 20) - D::kRing - 1};
+    int64_t pos[] = {start[0], start[1], start[2]};
+    for (int s = 0; s < 3; ++s) {
+        auto& d = *slots[s];
+        d.reset();
+        if (s == 1) d.reset();
+        const auto ids = ids_of(s + 1, start[s]);
+        if (!ids.empty()) d.note_rows(ids.data(), start[s], 0);
+        if (!refs[s].clone_alloc(a, err) || !refs[s].clone_bind(a, err) || !refs[s].copy_state_from(d, err)) return false;
+    }
+    const int width = a.n_taps() * a.n_embd();
+    std::vector<float> taps((size_t) T * width);
+    struct Range { int slot, first, count; };
+    auto round = [&](std::initializer_list<Range> ranges, bool resume) {
+        D::ContextInput group[3];
+        int n = 0;
+        std::fill(taps.begin(), taps.end(), -7.0f);  // rejected / unrelated verifier rows
+        for (auto [s, first, count] : ranges) {
+            group[n++] = {slots[s], first, count, pos[s]};
+            for (int r = 0; r < count; ++r) {
+                const int32_t token = token_of(s + 1, pos[s] + r);
+                slots[s]->note_rows(&token, 1, pos[s] + r);
+                for (int i = 0; i < width; ++i)
+                    taps[(size_t) (first + r) * width + i] = tap_value(s + 1, pos[s] + r, i);
+            }
+        }
+        if (cudaMemcpy(dev, taps.data(), taps.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) { err = "group tap upload"; return false; }
+        if (!D::context_group(dev, group, n, err)) return false;
+        for (auto [s, first, count] : ranges) {
+            auto& d = *slots[s];
+            auto& ref = refs[s];
+            const float* src = dev + (size_t) first * width;
+            const int64_t end = pos[s] + count;
+            check(d.ring_hi() == end && d.can_draft_current(end) && !d.can_draft_current(end + 1) && !d.has_deferred(),
+                  "each committed range is ready at its own next position with no deferred taps");
+            if (!resume) {
+                if (!ref.context(src, count, pos[s], err)) return false;
+            } else {
+                int32_t tokens[D::kDrafts], expected_tokens[D::kDrafts];
+                float probs[D::kDrafts], expected_probs[D::kDrafts];
+                std::vector<float> rows, expected_rows;
+                if (cudaMemcpyAsync(ref.landing(), src, (size_t) count * width * sizeof(float), cudaMemcpyDeviceToDevice, ref.stream()) != cudaSuccess ||
+                    !ref.draft(ref.landing(), count, pos[s], 7, expected_tokens, expected_probs, err) ||
+                    !d.draft_current(end, 7, tokens, probs, err) ||
+                    !d.debug_rows(rows, err) || !ref.debug_rows(expected_rows, err)) return false;
+                check(std::memcmp(rows.data(), expected_rows.data(), rows.size() * sizeof(float)) == 0 &&
+                      std::memcmp(tokens, expected_tokens, sizeof(tokens)) == 0 && std::memcmp(probs, expected_probs, sizeof(probs)) == 0,
+                      "block-only resume matches an independent context-plus-draft graph");
+            }
+            pos[s] = end;
+        }
+        return true;
+    };
+    for (int rows = T; rows >= 4; rows /= 2)
+        if (!round({{2, rows - 1, 1}, {0, 1, rows - 2}, {1, 0, 1}}, false)) return false;
+    if (!round({{1, 4, 2}, {2, 0, 1}, {0, 7, 1}}, true) ||
+        !round({{0, 6, 1}, {2, 2, 1}}, false) || !round({{2, 5, 1}}, true)) return false;
+
+    for (int s = 0; s < 3; ++s) {
+        auto& d = *slots[s];
+        std::vector<float> kv, expected;
+        std::vector<int64_t> tags, expected_tags;
+        if (!d.debug_ring(kv, tags, err) || !refs[s].debug_ring(expected, expected_tags, err)) return false;
+        check(tags == expected_tags && std::memcmp(kv.data(), expected.data(), kv.size() * sizeof(float)) == 0,
+              "group preserves every slot's ring and epoch across reordered rows and wrap");
+        if (!d.ring_log_on()) continue;
+        const auto ids = ids_of(s + 1, start[s] + 2047);
+        if (!d.context(dev, 1, start[s] + D::kRing, err)) return false;
+        bool cold = true;
+        d.begin_request(ids.data(), ids.size(), pos[s], &cold);
+        if (!d.debug_ring(kv, tags, err)) return false;
+        check(!cold && d.last_rebuilt == 1 && tags == expected_tags && slot_equal(d, kv, expected, (int) (start[s] % D::kRing)),
+              "each group member rebuilds its own overwritten row from the packed log");
+    }
+    return true;
+}
 #endif
 
 bool runtime_image_test(const char* pack, int device, float* dev, std::string& err) {
@@ -310,7 +400,7 @@ bool runtime_image_test(const char* pack, int device, float* dev, std::string& e
               slot_equal(dst, actual, before, (int) first), "the saved COW log rebuilds the overwritten slot with its original bytes");
     }
 #if !defined(STRATA_USE_HIP)
-    return pair_test(src, dst, dev, err);
+    return pair_test(src, dst, dev, err) && group_test(src, dst, dev, err);
 #else
     return true;
 #endif

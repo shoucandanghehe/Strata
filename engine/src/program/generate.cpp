@@ -165,6 +165,9 @@
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/program/continuous_batch.hpp"
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#include "strata/program/request_arena.hpp"
+#endif
 #include "strata/program/par_counters.hpp"
 #if defined(__linux__)
 #include <execinfo.h>
@@ -5499,9 +5502,29 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --kv-share-prefix needs --serve with the INT8 host KV pool, without snapshot exchange\n");
         return 2;
     }
+    const bool v3 = strata::program::batch_groups::switch_on(std::getenv("STRATA_V3"));
+    const bool step_trace = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_TRACE"));
+    const char* row_budget = v3 ? std::getenv("STRATA_V3_ROWS") : nullptr;
+    // The verifier reserves its largest shape at startup. Leave room for live
+    // requests on a 20 GiB card; wider builds can opt into a larger workspace.
+    int v3_rows = std::min(16, (int) strata::kernels::kVerifyMaxT);
+    if (row_budget && *row_budget) {
+        const auto end = row_budget + std::strlen(row_budget);
+        const auto parsed = std::from_chars(row_budget, end, v3_rows);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || v3_rows < 1 || v3_rows > strata::kernels::kVerifyMaxT) {
+            std::fprintf(stderr, "strata generate: STRATA_V3_ROWS must be between 1 and %d in this build\n",
+                         (int) strata::kernels::kVerifyMaxT);
+            return 2;
+        }
+    }
+    if (v3 && (!o.serve || !o.elastic_slot_vram || o.batch < 2 || o.batch > strata::kernels::kBatchMaxSlots)) {
+        std::fprintf(stderr, "strata generate: STRATA_V3 requires --serve, --elastic-slot-vram and --batch 2..%d for the initial sessions\n",
+                     (int) strata::kernels::kBatchMaxSlots);
+        return 2;
+    }
     const char* gpu_pool_env = std::getenv("STRATA_V2_GPU_POOL");
-    const bool v2_gpu_pool = gpu_pool_env && std::strcmp(gpu_pool_env, "1") == 0;
-    if (v2_gpu_pool && (!o.elastic_slot_vram || !std::getenv("STRATA_V2") ||
+    const bool v2_gpu_pool = v3 || (gpu_pool_env && std::strcmp(gpu_pool_env, "1") == 0);
+    if (!v3 && v2_gpu_pool && (!o.elastic_slot_vram || !std::getenv("STRATA_V2") ||
                         std::strcmp(std::getenv("STRATA_V2"), "1") != 0)) {
         std::fprintf(stderr, "strata generate: STRATA_V2_GPU_POOL=1 needs STRATA_V2=1 and --elastic-slot-vram\n");
         return 2;
@@ -8719,6 +8742,7 @@ int main(int argc, char** argv) {
                v != nullptr && v[0] != '\0' && v[0] != '0';
     };
     auto batch_max_t = [&]() -> int {
+        if (v3) return std::max(v3_rows, std::min(o.spec, (int) strata::kernels::kVerifyNarrowT));
         // Wide DFlash2+Suffix batch: allow full kVerifyMaxT rows per batch window (16 or 32) on wide builds!
         const bool wide_df2 = batch_df2_wanted && !piped_mtp && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                               ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
@@ -8872,13 +8896,13 @@ int main(int argc, char** argv) {
             const strata::core::SessionState& host_ss = k == 0 ? ss : stages[k - 1]->ss;
             const strata::core::QsaState* rope = g.n_qsa_layers() > 0 ? &host_ss.qsa_states[host_ss.qsa_primary()]
                                                                        : nullptr;
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, rope != nullptr, o.elastic_slot_vram);
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, rope != nullptr, o.elastic_slot_vram, v3);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
                 if (cudaMalloc(&buf, bytes) != cudaSuccess ||
-                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, rope, o.elastic_slot_vram) == 0) {
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, rope, o.elastic_slot_vram, v3) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -14214,7 +14238,7 @@ int main(int argc, char** argv) {
         // prompt-lookup window longer than that (--lookup-max-t) the other)
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : v3 || o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -14558,6 +14582,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (v3) ver.enable_v3_requests();
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -17395,7 +17420,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        const bool request_v2 = strata::program::batch_groups::switch_on(std::getenv("STRATA_V2"));
+        const bool request_v2 = v3 || strata::program::batch_groups::switch_on(std::getenv("STRATA_V2"));
         const bool dynamic_requested = kv_pool.active() &&
             (request_v2 || strata::program::batch_groups::switch_on(std::getenv("STRATA_DYNAMIC_KV_SLOTS")));
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
@@ -17444,12 +17469,36 @@ int main(int argc, char** argv) {
 #else
         const bool dynamic_slot_vision = false;
 #endif
-        const int64_t slot_mrope_stride = o.max_context + strata::kernels::kVerifyMaxT;
+        int64_t slot_mrope_stride = o.max_context + strata::kernels::kVerifyMaxT;
         std::unique_ptr<int32_t, decltype(&cudaFree)> slot_mrope(nullptr, cudaFree);
+        int32_t* request_positions = nullptr;
         std::vector<int32_t> slot_mrope_identity;
         std::vector<size_t> slot_mrope_dirty;
-#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         if (dynamic_slot_vision) {
+            slot_mrope_identity.resize((size_t) slot_mrope_stride * 3);
+            for (size_t i = 0; i < slot_mrope_identity.size(); ++i) slot_mrope_identity[i] = (int32_t) (i / 3);
+        }
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        strata::program::RequestArena request_arena;
+        if (v3) {
+            const auto bytes = strata::core::session_bytes(g, o.max_context, K, 0, -1, true, true, true);
+            if (!request_arena.reserve(o.batch, bytes, dynamic_slot_vision ? slot_mrope_stride : 0)) {
+                std::fprintf(stderr, "strata serve: cannot reserve virtual addresses for request state\n");
+                return 1;
+            }
+            if (dynamic_slot_vision) {
+                slot_mrope_stride = request_arena.stride();
+                if (slot_mrope_stride > INT32_MAX / strata::kernels::kBatchMaxSlots) {
+                    std::fprintf(stderr, "strata serve: request positions exceed int32\n");
+                    return 1;
+                }
+                request_positions = request_arena.positions();
+                ver.set_slot_mrope(request_positions, (int32_t) slot_mrope_stride);
+            }
+        }
+#endif
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (dynamic_slot_vision && !v3) {
             if (slot_mrope_stride > INT32_MAX / o.batch) {
                 std::fprintf(stderr, "strata serve: image positions for the batch slots exceed int32\n");
                 return 1;
@@ -17461,8 +17510,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             slot_mrope.reset(arena);
-            slot_mrope_identity.resize(entries);
-            for (size_t i = 0; i < entries; ++i) slot_mrope_identity[i] = (int32_t) (i / 3);
+            request_positions = arena;
             for (int b = 0; b < o.batch; ++b)
                 if (cudaMemcpy(arena + entries * (size_t) b, slot_mrope_identity.data(),
                                entries * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -17551,6 +17599,7 @@ int main(int argc, char** argv) {
                                        " batch_groups=" + std::to_string(o.batch_groups) +
                                        (dynamic_pool ? " dynamic_kv_slots=1" : "") +
                                        (v2 ? " strata_v2=1 slot_logprobs=1" : "") +
+                                       (v3 ? " strata_v3=1 batch_rows=" + std::to_string(v3_rows) : "") +
                                        (dynamic_prefix_cache ? " dynamic_prefix_cache=1" : "") +
                                        (dynamic_slot_vision ? " dynamic_slot_vision=1" : "") +
                                        (o.kv_share_prefix ? " kv_share_prefix=1" : "") +
@@ -18158,16 +18207,17 @@ int main(int argc, char** argv) {
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
-        const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
-                                    ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
-        int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
+        const bool wide_drafts = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
+                                  ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
+        const bool batch_wide_df2 = v3 || wide_drafts;
+        int batch_df2_win_cap = v3 ? v3_rows : (int) strata::kernels::kVerifyMaxT;   // can shrink on graph capture OOM
         const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
                                   ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const int batch_df2_skip_min = [] {
             const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
             return (e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 6;
         }();
-        const bool batch_snap_on = batch_wide_df2 &&
+        const bool batch_snap_on = wide_drafts &&
                                    ([] { const char* e = std::getenv("STRATA_BATCH_SNAP"); return !(e != nullptr && e[0] == '0'); }());
         std::optional<strata::spec::DraftPolicy> solo_draft_policy;
         if (batch_solo_verify && (v2 || strata::program::batch_groups::switch_on(std::getenv("STRATA_BATCH_SOLO_DRAFT_POLICY")))) {
@@ -18175,21 +18225,27 @@ int main(int argc, char** argv) {
             solo_draft_policy->set_sizes(policy.sizes(), policy.sizes_hi());
             solo_draft_policy->set_robust(spec_cost);
         }
-        std::vector<strata::spec::SuffixDrafter> batch_sfx;
+        std::vector<std::optional<strata::spec::SuffixDrafter>> batch_sfx(bs.size());
         std::vector<uint64_t> batch_sfx_gen(bs.size(), 0);
         if (batch_sfx_on) {
-            batch_sfx.reserve(bs.size());
-            for (size_t b = 0; b < bs.size(); ++b) {
-                batch_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-                if (shadow_codec.encode != nullptr) batch_sfx.back().set_shadow_codec(shadow_codec);
+            for (auto& index : batch_sfx) {
+                index.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+                if (shadow_codec.encode != nullptr) index->set_shadow_codec(shadow_codec);
             }
             std::fprintf(stderr, "strata batch: WIDE FUSED SPECULATIVE active (win_cap=%d, suffix=on, df2_skip=%d, snap=%d)\n",
-                         (int) (batch_wide_df2 ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT),
+                         (int) (batch_wide_df2 ? batch_df2_win_cap : strata::kernels::kVerifyNarrowT),
                          batch_df2_skip_min, (int) batch_snap_on);
         }
         auto sync_batch_sfx = [&](int b) -> strata::spec::SuffixDrafter& {
-            strata::spec::SuffixDrafter& sx = batch_sfx[(size_t) b];
             const BSlot& q = bs[(size_t) b];
+            auto& index = batch_sfx[(size_t) b];
+            if (!index) {
+                // Overflow requests need a suffix index only when a window has spare rows.
+                const int64_t capacity = q.rd_n + std::min<int64_t>(o.max_context - q.rd_n, q.max_new);
+                index.emplace(std::max(1, o.suffix_draft), 64, (size_t) capacity + 4096);
+                if (shadow_codec.encode != nullptr) index->set_shadow_codec(shadow_codec);
+            }
+            auto& sx = *index;
             if (batch_sfx_gen[(size_t) b] != q.req_gen) {
                 sx.reset();
                 sx.set_prompt_len(q.ids.size());
@@ -18399,6 +18455,18 @@ int main(int argc, char** argv) {
             std::printf("\n");
             std::fflush(stdout);
         };
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        auto release_request = [&](size_t b) {
+            if (b >= (size_t) o.batch) {
+                slot_df2[b].reset();
+                batch_sfx[b].reset();
+                batch_sfx_gen[b] = 0;
+            }
+            if (request_arena.release((int) b)) return true;
+            err = "could not release request state pages";
+            return false;
+        };
+#endif
         auto unmap_idle_qsa = [&](strata::core::SessionState& lane, int slot) {
             if (!o.elastic_slot_vram) return true;
             const auto bytes = strata::core::session_qsa_mapped_bytes(lane);
@@ -18409,6 +18477,9 @@ int main(int argc, char** argv) {
             }
             if (trace) std::fprintf(stderr, "strata trace: QSA unmap slot %d: %llu MiB\n",
                                     slot, (unsigned long long) (bytes >> 20));
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (v3 && slot >= 0) return release_request((size_t) slot);
+#endif
             return true;
         };
         // Only after a batch window, with its committed target and draft state settled. The
@@ -18720,6 +18791,41 @@ int main(int argc, char** argv) {
                 }
                 return best;
             };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            auto map_request_state = [&](size_t b, const BSlot& sl) {
+                err.clear();
+                if (b >= (size_t) o.batch) {
+                    // Leave the configured headroom for graph capture and at least one
+                    // writable index page per QSA layer. A shortfall queues the request.
+                    const uint64_t needed = request_arena.state_bytes() + slot_df2.front()->vram_bytes() +
+                        ss.qsa_alloc * strata::core::vmm_granularity() + ((uint64_t) std::max(0, o.vram_reserve_mib) << 20);
+                    if (!ver.make_request_room(needed, err)) return false;
+                    void* base = request_arena.map_state((int) b);
+                    if (!base) return false;
+                    auto draft = std::make_unique<strata::core::Dflash2Drafter>();
+                    if (!draft->clone_alloc(df2, err) || !draft->clone_bind(df2, err)) return false;
+                    draft->set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+                    if (b == bs.size()) {
+                        auto state = std::make_unique<strata::core::SessionState>();
+                        if (!strata::core::session_init(g, o.max_context, K, base, *state, 0, -1,
+                                                       &ss.qsa_states[ss.qsa_primary()], true, true)) {
+                            err = "cannot initialize request state";
+                            return false;
+                        }
+                        if (!kv_pool.attach(*state, err) || !ver.append_request(*state, err)) return false;
+                        bslot_ss[0].push_back(std::move(state));
+                        bs.emplace_back();
+                        slot_df2.emplace_back();
+                        batch_sfx.emplace_back();
+                        batch_sfx_gen.push_back(0);
+                        std::printf("BCAPACITY %zu\n", bs.size());
+                    }
+                    slot_df2[b] = std::move(draft);
+                }
+                return request_arena.extend_positions((int) b, sl.pool_cells,
+                            sl.vision ? sl.vision->positions : slot_mrope_identity, err);
+            };
+#endif
             auto dispatch = [&](size_t b) {
                 for (;;) {
                     auto next = next_slot();
@@ -18748,9 +18854,23 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (o.elastic_slot_vram) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        if (v3 && !map_request_state(b, next->state)) {
+                            if (b == bs.size()) {
+                                if (!request_arena.release((int) b)) return false;
+                            } else if (!release_request(b)) return false;
+                            if (!err.empty()) return false;
+                            if (batch_on()) return true;
+                            err = "cannot map the request's position table";
+                            return false;
+                        }
+#endif
                         auto& lane = *bslot_ss[0][b];
                         bool vram_busy = false;
                         if (!kv_pool.map_request(lane, next->kv, next->state.pool_cells, err, &vram_busy)) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                            if (v3 && !release_request(b)) return false;
+#endif
                             // An admitted request keeps its host reservation while another slot owns the VRAM.
                             if ((vram_busy || next->image) && batch_on()) { err.clear(); return true; }
                             const auto& sl = next->state;
@@ -18774,13 +18894,21 @@ int main(int argc, char** argv) {
                     return true;
                 }
             };
-            for (size_t b = 0; b < bs.size() && !logical_slots.empty(); ++b)
-                if (!bs[b].active && !bs[b].paused && !dispatch(b)) return false;
+            // Reuse free descriptors before growing. A descriptor is a stable
+            // address, not a permanent reservation or an iteration's row number.
+            for (size_t b = 0; !logical_slots.empty() &&
+                 (b < bs.size() || (v3 && b < strata::kernels::kBatchMaxSlots)); ++b) {
+                if (b < bs.size() && (bs[b].active || bs[b].paused)) continue;
+                if (!dispatch(b)) return false;
+                if (v3 && (b == bs.size() || !bs[b].active)) break;
+            }
             const auto next = next_slot();
             if (next == logical_slots.end()) return true;
-            if (strata::kernels::cvec().loaded() && next->state.cvec != strata::kernels::cvec_enabled() &&
-                next->state.priority == 0) return true;
             const int priority = next->state.priority;
+            // Limits on rows cause iteration-level rotation, never a snapshot.
+            // Queue ordinary work if even its private state cannot reside.
+            if (priority == 0 && (v3 || (strata::kernels::cvec().loaded() &&
+                                        next->state.cvec != strata::kernels::cvec_enabled()))) return true;
             for (size_t b = 0; b < bs.size(); ++b) {
                 const auto& sl = bs[b];
                 if (!sl.active || sl.client < 0 || sl.stop || sl.priority > priority ||
@@ -19278,6 +19406,10 @@ int main(int argc, char** argv) {
                         if (busy) err.clear();
                         return false;
                     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (v3 && !request_arena.extend_positions((int) b, target,
+                              sl.vision ? sl.vision->positions : slot_mrope_identity, err)) return false;
+#endif
                     sl.pool_cells = target;
                     return true;
                 };
@@ -19350,23 +19482,28 @@ int main(int argc, char** argv) {
             static size_t next_slot = 0;
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
-            // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
-            const int win_cap = batch_df2
+            int win_cap = batch_df2
                                     ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
                                     : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
-            int df2_extra[64] = {};
-            const int32_t* used_sfx[64] = {};
+            int df2_extra[strata::kernels::kBatchMaxSlots] = {};
+            const int32_t* used_sfx[strata::kernels::kBatchMaxSlots] = {};
             int nact_all = 0;
             bool solo_verify = false;
             int solo_draft_slot = -1, solo_lookup_n = 0, solo_match = 0;
             int32_t lookup[strata::kernels::kVerifyMaxT];
             Clock::time_point solo_round_start;
             if (batch_df2) {
-                int act_ids[64] = {}, nact = 0;
+                int act_ids[strata::kernels::kBatchMaxSlots] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active && !schedule.bulk(bs[b])) act_ids[nact++] = (int) b;
                 nact_all = nact;
+                if (v3) {
+                    // --lookup-max-t can be much wider than --spec. It is a suffix
+                    // limit, not a reason to capture a new large graph on every step.
+                    const int speculation = wide_drafts && nact > 1 ? v3_rows : S_mtp_wide;
+                    win_cap = schedule.window_rows(nact, win_cap, speculation);
+                }
                 solo_verify = batch_solo_verify && nact == 1 && !in_prompt_read && !bs[(size_t) act_ids[0]].rd_on;
                 if (solo_verify && solo_draft_policy && act_ids[0] < (int) std::size(df2_extra)) {
                     solo_draft_slot = act_ids[0];
@@ -19467,9 +19604,14 @@ int main(int argc, char** argv) {
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     const size_t row_bytes = (size_t) d.n_taps() * (size_t) g.n_embd * 4;
                     const strata::core::OnDevice on_d(d.device());
-                    if (!d.has_deferred() || d.deferred_hi() != q.p || !d.catch_up(q.p - 1, err) ||
-                        cudaMemcpyAsync(d.landing(), d.deferred_row(q.p - 1), row_bytes, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess ||
-                        !d.draft(d.landing(), 1, q.p - 1, q.x, dd, pp, err)) {
+                    const bool drafted =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        v3 && d.can_draft_current(q.p) ? d.draft_current(q.p, q.x, dd, pp, err) :
+#endif
+                          d.has_deferred() && d.deferred_hi() == q.p && d.catch_up(q.p - 1, err) &&
+                          cudaMemcpyAsync(d.landing(), d.deferred_row(q.p - 1), row_bytes, cudaMemcpyHostToDevice, d.stream()) == cudaSuccess &&
+                          d.draft(d.landing(), 1, q.p - 1, q.x, dd, pp, err);
+                    if (!drafted) {
                         if (err.empty()) err = "the deferred rows do not end at the slot's position";
                         std::fprintf(stderr, "strata batch: DFlash2 slot %d: catch-up failed (%s): no drafts for it this round\n", b, err.c_str());
                         err.clear();
@@ -19521,7 +19663,8 @@ int main(int argc, char** argv) {
                                      b, (long long) q.p, draft_width, used_sfx[b] ? "lookup" : "DFlash2", df2_extra[b] + 1);
                 }
             }
-            // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
+            // A complete cohort keeps canonical order. If it exceeds the row
+            // budget, resume from the first unserved request on the next turn.
             const size_t saved_next_slot = next_slot;
             const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
@@ -19726,6 +19869,15 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
             }
+            if (step_trace && S > prompt_rows) {
+                std::printf("BSTEP %d ", S - prompt_rows);
+                const char* sep = "";
+                for (int a = 0; a < A; ++a) if (!bs[(size_t) active[a]].rd_on) {
+                    std::printf("%s%d:%d", sep, client_of(active[a]), nrow[a]);
+                    sep = ",";
+                }
+                std::printf("\n");
+            }
             if (trace && prompt_rows > 0 && prompt_rows < S)
                 std::fprintf(stderr, "strata trace: mixed window: %d prompt rows, %d decode rows\n", prompt_rows, S - prompt_rows);
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
@@ -19742,7 +19894,12 @@ int main(int argc, char** argv) {
                 return true;
             };
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-            const bool pair_window = df2_pair && A == 2 && keep[0] + keep[1] <= strata::core::Dflash2Drafter::kRows;
+            using Drafter = strata::core::Dflash2Drafter;
+            const bool pair_window = df2_pair && A == 2 && active[0] < 2 && active[1] < 2 &&
+                                     keep[0] + keep[1] <= Drafter::kRows;
+            const bool group_context = v3 && df2_prefill_tap_stride && nact_all >= win_cap;
+            Drafter::ContextInput context_rows[strata::kernels::kVerifyMaxT];
+            int n_context = 0;
             int pair_row[2] = {-1, -1};
 #else
             constexpr bool pair_window = false;
@@ -19781,7 +19938,7 @@ int main(int argc, char** argv) {
                     nan_flush = true;
                     continue;
                 }
-                if (b == solo_draft_slot && used_sfx[b]) batch_sfx[(size_t) b].observe(nrow[t] - 1, keep[b] - 1);
+                if (b == solo_draft_slot && used_sfx[b]) batch_sfx[(size_t) b]->observe(nrow[t] - 1, keep[b] - 1);
                 int emit_from = 0;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (sl.rd_on) {
@@ -19800,6 +19957,13 @@ int main(int argc, char** argv) {
                         }
                         auto& d = *slot_df2[(size_t) b];
                         d.note_rows(tok + first[t], k, pos[first[t]]);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        if (group_context) {
+                            context_rows[n_context++] = {&d, first[t], k, pos[first[t]]};
+                            sl.x = sl.rd[sl.rd_at++];
+                            continue;
+                        }
+#endif
                         // In a mixed pair queue prompt context now and join after submitting the decode peer.
                         const bool direct = df2_prefill_tap_stride != 0 && ver.device() == d.device();
                         const float* taps = direct ? ver.tap_dev() + first[t] * df2_prefill_tap_stride : d.landing();
@@ -19866,6 +20030,20 @@ int main(int argc, char** argv) {
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     const int kp = keep[b];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (group_context || (v3 && df2_prefill_tap_stride && kp > Drafter::kRows)) {
+                        if (d.has_deferred()) {
+                            if (!d.catch_up(pos[first[t]], err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            d.clear_deferred();
+                        }
+                        context_rows[n_context++] = {&d, first[t], kp, pos[first[t]]};
+                        sl.draft_ready = false;
+                        continue;
+                    }
+#endif
                     bool skip_df2_for_sfx = false;
                     if (batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer) {
                         auto& sx = sync_batch_sfx(b);
@@ -19939,6 +20117,10 @@ int main(int argc, char** argv) {
             }
 #if defined(STRATA_HAVE_DFLASH2)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (n_context && !Drafter::context_group(ver.tap_dev(), context_rows, n_context, err)) {
+                std::printf("ERR batch DFlash2 context: %s\n", err.c_str());
+                return false;
+            }
             if (pair_window) {
                 if (pair_row[0] >= 0 && pair_row[1] >= 0) {
                     const auto input = [&](int b) {
@@ -20121,7 +20303,7 @@ int main(int argc, char** argv) {
                 if (batch_df2) {
                     int64_t cu = 0, cr = 0, dr = 0;
                     double cm = 0;
-                    for (const auto& dsl : slot_df2) { cu += dsl->n_catchups; cr += dsl->n_catchup_rows; dr += dsl->n_deferred_rows; cm += dsl->ms_catchup; }
+                    for (const auto& dsl : slot_df2) if (dsl) { cu += dsl->n_catchups; cr += dsl->n_catchup_rows; dr += dsl->n_deferred_rows; cm += dsl->ms_catchup; }
                     std::fprintf(stderr, "strata batch: DFlash2 slots: %lld rows deferred (no spare window row), %lld catch-ups replayed %lld rows in %.1f ms (%.2f ms each)\n",
                                  (long long) dr, (long long) cu, (long long) cr, cm, cu > 0 ? cm / (double) cu : 0.0);
                 }
@@ -21146,8 +21328,8 @@ int main(int argc, char** argv) {
                                 const bool was_busy = busy.exchange(true);
                                 bool read_ok;
                                 {
-                                    const strata::kernels::MropeTableScope rope(slot_mrope
-                                        ? slot_mrope.get() + (size_t) slot_mrope_stride * 3 * b : nullptr);
+                                    const strata::kernels::MropeTableScope rope(request_positions
+                                        ? request_positions + (size_t) slot_mrope_stride * 3 * b : nullptr);
                                     read_ok = sp.run_slot_chunk(lane, tokens.data(), n, sl.p, o.draft_tap_block, taps,
                                                                sl.vision ? sl.vision->rows.data() : nullptr, err);
                                 }

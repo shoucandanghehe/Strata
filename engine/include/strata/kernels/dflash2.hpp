@@ -87,6 +87,16 @@ struct Df2Ring { void* k; void* v; int64_t* tags; const int32_t* epoch; };
 /// A packed context projection writes only the owning slot's ring. Positions and rotary tables are already packed.
 void df2_kv_ring_pair(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
                       Df2Ring a, Df2Ring b, const int32_t* split, int slots, int rows, int heads, float eps, void* stream);
+/// By-value CUDA launch arguments: a changing set of owners and source offsets needs no device pointer table.
+constexpr int kDf2ContextRows = 64;
+struct Df2ContextRows { int32_t src[kDf2ContextRows], pos[kDf2ContextRows]; };
+struct Df2RingRows {
+    struct Row { void* k; void* v; int64_t* tags; int32_t epoch; };
+    Row dst[kDf2ContextRows];
+};
+void df2_quant_group(const float* taps, const Df2ContextRows& layout, int K, int rows, void* xq, float* xd, int32_t* pos, void* stream);
+void df2_kv_ring_group(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                       const Df2RingRows& rings, bool bf16, int slots, int rows, int heads, float eps, void* stream);
 #endif
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
