@@ -944,17 +944,18 @@ bool Verifier::tapping_chain() const {
     return have == tap_total();
 }
 
-bool Verifier::stage_prefilled_tap(int row, const float* tap, std::string& err) {
-    if (!v3_requests_ || lb_ != 0 || !last_stage() || !tap_dev_ || !tap || row < 0 || row >= max_t_) {
+bool Verifier::stage_prefilled_tap(int row, const float* tap, std::string& err, int count) {
+    if (!v3_requests_ || lb_ != 0 || !last_stage() || !tap_dev_ || !tap || row < 0 || count < 1 || row > max_t_ - count) {
         err = "verify: invalid V3 prefilled tap row";
         return false;
     }
     const OnDevice on_device(device_);
     const size_t stride = tap_layers_.size() * (size_t) g_->n_embd;
     const size_t offset = (size_t) row * stride;
-    cudaError_t e = cudaMemcpyAsync(tap_dev_ + offset, tap, stride * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+    const size_t bytes = count * stride * sizeof(float);
+    cudaError_t e = cudaMemcpyAsync(tap_dev_ + offset, tap, bytes, cudaMemcpyDeviceToDevice, cs_);
     if (e == cudaSuccess && h_tap_)
-        e = cudaMemcpyAsync(h_tap_ + offset, tap_dev_ + offset, stride * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+        e = cudaMemcpyAsync(h_tap_ + offset, tap_dev_ + offset, bytes, cudaMemcpyDeviceToHost, cs_);
     // The next prefill segment can overwrite tap on a different stream as soon as its callback returns.
     if (e == cudaSuccess) e = cudaStreamSynchronize(cs_);
     if (e != cudaSuccess) { err = std::string("verify: staging prefilled tap: ") + cudaGetErrorString(e); return false; }
@@ -1747,8 +1748,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a streamed K/V's resolve and the attention once per run instead of once per row.  They are the same kernels with
     // n rows instead of 1, as the solo window runs them over its rows.  Opt-in (#5864, off until the two-card
     // measurement): STRATA_BATCH_SLOT_RUNS=1; unset, row by row, as before.
-    static const bool slot_runs_env = [] { const char* v = std::getenv("STRATA_BATCH_SLOT_RUNS"); return v != nullptr && std::atoi(v) != 0; }();
-    const bool slot_runs = batch_rec_ && dec_batch && slot_runs_env;
+    static const int slot_runs_env = [] {
+        const char* v = std::getenv("STRATA_BATCH_SLOT_RUNS");
+        return v ? int(std::atoi(v) != 0) : -1;
+    }();
+    static const bool score_groups = env_on("STRATA_V3_QSA_GROUPS");
+    const bool group_v3 = v3_requests_ && score_groups && batch_qsa_stream_opt_on();
+    const bool slot_runs = batch_rec_ && dec_batch && (slot_runs_env < 0 ? group_v3 : slot_runs_env != 0);
     // the end of the run of rows of row `first`'s slot in [first, end) (one row when the runs are off)
     auto run_end = [&](int first, int end, bool on) {
         int t = first + 1;
@@ -2765,7 +2771,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool global_pages = st.host.gpu.directory != nullptr;
                 static const bool prefix_scan = env_on("STRATA_V2_QSA_SCAN");
                 bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb &&
-                                     (!global_pages || (prefix_scan && te - tb <= 8));
+                                     (!global_pages || group_v3 || (prefix_scan && te - tb <= 8));
                 const int pool_rows = st.host.gpu.directory
                     ? (int) (st.n_slots / ((cap_ + s.page_size - 1) / s.page_size + 1)) : n;
                 strata::kernels::QsaScoreGroups sg{};
@@ -2830,7 +2836,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 // Share the read-only score pass even when the CLOCK directory
                 // requires ordered resolve + attention for each sequence.
-                const bool grouped_scores = stream_opt_ok && (!global_pages || sg.ng == 2);
+                const bool grouped_scores = stream_opt_ok && (!global_pages || group_v3 || sg.ng == 2);
                 stream_opt_ok = stream_opt_ok && !global_pages;
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
                 if (batch_rec_ && g_qsa_slots && !stream_opt_ok)
@@ -7167,25 +7173,32 @@ bool Verifier::sample_prefilled_rows(const int* rows, int S, const int32_t* toke
         err = "verify: invalid single-device V3 prefilled window";
         return false;
     }
+    if (prefilled_count_ && (S != prefilled_count_ || !std::equal(rows, rows + S, last_rows_) ||
+            !std::equal(pos, pos + S, last_pos_b_) || !std::equal(tokens, tokens + S, last_tokens_))) {
+        err = "verify: head rows do not match the speculative prefill";
+        return false;
+    }
     for (int t = 0; t < S; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots() || offsets[t] < 0 ||
             pos[t] < 0 || pos[t] >= slots_[(size_t) rows[t]]->max_cells ||
-            std::find(rows, rows + t, rows[t]) != rows + t) {
-            err = "verify: invalid prefilled row or duplicate slot";
+            (!prefilled_count_ && std::find(rows, rows + t, rows[t]) != rows + t)) {
+            err = "verify: invalid or unrecorded prefilled row";
             return false;
         }
     }
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     const size_t stride = (size_t) g_->hc * g_->n_embd;
-    for (int t = 0; t < S; ++t) {
-        const cudaError_t e = cudaMemcpyAsync(R_ + (size_t) t * stride, residuals + (size_t) offsets[t] * stride,
-                                               stride * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+    for (int t = 0; t < S;) {
+        const int first = t++;
+        while (prefilled_count_ && t < S && offsets[t] == (int64_t) offsets[t - 1] + 1) ++t;
+        const cudaError_t e = cudaMemcpyAsync(R_ + (size_t) first * stride, residuals + (size_t) offsets[first] * stride,
+                                               (t - first) * stride * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
         if (e != cudaSuccess) { err = std::string("verify: staging prefilled residual: ") + cudaGetErrorString(e); return false; }
     }
 
     // Prefill already applied the last layer's write to R. Keep full logits available for
-    // sample_rows and copy_logits; neither a decoder window nor a slot commit is needed.
+    // sample_rows and copy_logits; do not recapture a decoder window.
     split_logits_materialized_ = false;
     last_batch_ = false;
     if (!run_head(S, cs_, false, nullptr, err)) return false;
@@ -7199,6 +7212,90 @@ bool Verifier::sample_prefilled_rows(const int* rows, int S, const int32_t* toke
     if (e != cudaSuccess) { err = std::string("verify: prefilled head: ") + cudaGetErrorString(e); return false; }
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
+    return true;
+}
+
+bool Verifier::commit_prefilled_prefixes(const int* keep, std::string& err) {
+    using namespace strata::kernels;
+    if (!keep || prefilled_count_ < 1 || last_t_ != prefilled_count_) {
+        err = "verify: no sampled speculative prefill";
+        return false;
+    }
+    for (int t = 0; t < last_t_;) {
+        const int first = t, slot = last_rows_[first];
+        while (t < last_t_ && last_rows_[t] == slot) ++t;
+        if (keep[slot] < 1 || keep[slot] > t - first) {
+            err = "verify: accepted prefix is outside its prefilled slot group";
+            return false;
+        }
+    }
+    const OnDevice on_device(device_);
+    const auto& g = *g_;
+    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim;
+    const int64_t conv = g.ssm_state_size * HV * g.ssm_state_size, stride = conv + C * (g.ssm_d_conv - 1);
+    const int64_t R = g.idx_block, HS = (int64_t) NG_HIST * NG_HC_DIM;
+    auto copy = [&](void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+        const auto e = cudaMemcpyAsync(dst, src, bytes, kind, cs_);
+        if (e != cudaSuccess) err = std::string("verify: committing prefilled state: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    };
+    for (int t = 0; t < last_t_;) {
+        const int first = t, b = last_rows_[first];
+        while (t < last_t_ && last_rows_[t] == b) ++t;
+        const int n = t - first, kp = keep[b];
+        if (n == 1) continue;   // the prefill path kept this row in place
+        auto& sx = *slots_[b];
+        const size_t cb = (size_t) b * (2 + max_t_);
+        const int64_t pos0 = last_pos_b_[first], end = pos0 + kp;   // exclusive accepted end
+        h_commitb_[cb] = kp;
+        h_commitb_[cb + 1] = (int32_t) ((end / R - 1) * R);       // pos_base is zero in run_slot_batch
+        if (!copy(commitb_ + cb, h_commitb_ + cb, 2 * sizeof(int32_t), cudaMemcpyHostToDevice)) return false;
+        if (!gdn_commit_layers(sx.gdn_state, stride, conv, qkv_L_ + first * C, max_t_ * C, h_L_ + first * C, max_t_ * C,
+                               gate_L_ + first * HV, beta_L_ + first * HV, max_t_ * HV, (int) C, (int) g.ssm_k_heads,
+                               (int) HV, n, (int) g.n_gdn_layers(), commitb_ + cb, cs_)) {
+            // Same fallback as the verifier's ordinary commit for the split/debug recurrence kernels.
+            for (int64_t l = 0, gi = 0; l < g.n_layers; ++l) {
+                if (is_qsa_layer(g, l)) continue;
+                const auto* gamma = need(LayerView(*wt_, l), "ssm_norm.weight", err);
+                if (!gamma) return false;
+                float* state = sx.gdn_state + gi * stride;
+                const int64_t at = gi++ * max_t_ + first;
+                gdn_conv_commit(state + conv, qkv_L_ + at * C, (int) C, commitb_ + cb, cs_);
+                gdn_step_norm_multi(state, h_L_ + at * C, (int) C, gate_L_ + at * HV, beta_L_ + at * HV, z_,
+                                    (const float*) gamma->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV,
+                                    n, commitb_ + cb, cs_, n);
+            }
+        }
+        if (kp < n) {
+            const int row = first + kp - 1;
+            for (int64_t qi = 0; qi < g.n_qsa_layers(); ++qi) {
+                const auto& st = sx.qsa_states[qi];
+                // Tail cell j holds the latest F16-rounded key at a position congruent to j mod R.
+                // Restore only cells that rejected tokens overwrote. Unwritten cells keep their entry value.
+                for (int64_t j = 0; j < R - 1; ++j) {
+                    if (end + (j - end % R + R) % R >= pos0 + n) continue;
+                    const int64_t last = end - 1 - ((end - 1) % R - j + R) % R;
+                    const float* src = last < pos0 ? prefilled_tail(first, qi) + j * ID : prefilled_keys(first + (int) (last - pos0), qi);
+                    if (!copy(st.idx_tail + j * ID, src, ID * sizeof(float), cudaMemcpyDeviceToDevice)) return false;
+                }
+                if (end / R != (pos0 + n) / R) {
+                    // The rejected suffix completed a block: restore the spare key and the latest accepted
+                    // completion (or the entry position if this prefix completed no block). Future blocks are invisible.
+                    const auto* block_pos = end / R == pos0 / R ? prefilled_block_pos(first, qi) : commitb_ + cb + 1;
+                    if (!copy(st.idx_block_pos, block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice) ||
+                        !copy(st.idx_pooled + (end / R) * ID, st.idx_dead, ID * sizeof(float), cudaMemcpyDeviceToDevice))
+                        return false;
+                }
+            }
+            if (ss_->ple.ready() && !copy(sx.ple_hist, prefilled_hist(row), HS * sizeof(float), cudaMemcpyDeviceToDevice))
+                return false;
+        }
+        sx.ple_prev[0] = kp == 1 ? sx.ple_prev[1] : last_tokens_[first + kp - 2];
+        sx.ple_prev[1] = last_tokens_[first + kp - 1];
+    }
+    const auto e = cudaStreamSynchronize(cs_);
+    if (e != cudaSuccess) { err = std::string("verify: prefilled prefix commit: ") + cudaGetErrorString(e); return false; }
+    prefilled_count_ = 0;
     return true;
 }
 

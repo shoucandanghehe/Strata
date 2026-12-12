@@ -6655,59 +6655,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     }
 }
 
-// Every IQ3_S grid byte is odd: flipping bits 1..7 negates it exactly.
-// Keep this mask local to IQ3_S; the other codebooks include even values.
-__device__ __forceinline__ void iq3_stage(uint32_t* grid, int tid) {
-    grid[tid] = iq3s_grid[tid];
-    grid[tid + 256] = iq3s_grid[tid + 256];
-    if (tid < 16) grid[512 + tid] = (uint32_t) nib_mask(tid) & 0xfefefefeu;
-}
-
-// Read both rows before either dot. Look up the next 16 weights while the current
-// half feeds DP4A. The activation is shared; each row keeps its own integer sum.
-template<int Stride, int N>
-__device__ __forceinline__ void iq3_pair(const uint8_t* a, const uint8_t* b, int k, const block_q8_1* x,
-                                         const uint32_t* grid, float (&sa)[N], float (&sb)[N]) {
-    const int i = k & 7;
-    struct Block { uint32_t codes[2], signs, high; int scale; float d; };
-    auto fetch = [&](const uint8_t* row) {
-        const auto& w = ((const block_iq3_s*) row)[k >> 3];
-        return Block{{(uint32_t) get_int_b2(w.qs, 2 * i), (uint32_t) get_int_b2(w.qs, 2 * i + 1)},
-                     (uint32_t) get_int_b2(w.signs, i), w.qh[i],
-                     1 + 2 * ((w.scales[i >> 1] >> ((i & 1) * 4)) & 15), __half2float(w.d)};
-    };
-    struct Half { int v[4]; };
-    auto unpack = [&](const Block& w, int h) {
-        Half r;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int id = ((w.codes[h] >> (8 * j)) & 255) | ((w.high << (8 - 4 * h - j)) & 256);
-            r.v[j] = grid[id] ^ grid[512 + ((w.signs >> (16 * h + 4 * j)) & 15)];
-        }
-        return r;
-    };
-    auto dot = [&](Half r, int h, int (&sum)[N]) {
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-#pragma unroll
-            for (int j = 0; j < N; ++j)
-                sum[j] = ggml_cuda_dp4a(r.v[m], get_int_b4(x[j * Stride + k].qs, 4 * h + m), sum[j]);
-        }
-    };
-    const Block u = fetch(a), v = fetch(b);
-    int ia[N] = {}, ib[N] = {};
-    const Half u0 = unpack(u, 0), u1 = unpack(u, 1);
-    dot(u0, 0, ia);
-    const Half v0 = unpack(v, 0);
-    dot(u1, 1, ia);
-    const Half v1 = unpack(v, 1);
-    dot(v0, 0, ib);
-#pragma unroll
-    for (int j = 0; j < N; ++j) sa[j] += u.d * __low2float(x[j * Stride + k].ds) * (ia[j] * u.scale);
-    dot(v1, 1, ib);
-#pragma unroll
-    for (int j = 0; j < N; ++j) sb[j] += v.d * __low2float(x[j * Stride + k].ds) * (ib[j] * v.scale);
-}
+#include "iq3_pipe.cuh"
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
@@ -7023,6 +6971,10 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
     return __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
 #endif
 }
+
+#if !defined(__HIPCC__)
+#include "iq3_sparse.cuh"
+#endif
 
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
@@ -7862,6 +7814,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return v && v[0] == '1';
     }();
     const bool iq3_pipe = iq3_requested && L.n_embd == 2048 && L.n_ff == 512;
+    // Qwen4's 2..16-row windows (eight routed experts per token).
+    static const bool sparse = [] { const char* v = std::getenv("STRATA_IQ3_SPARSE"); return v && v[0] == '1'; }();
+    const bool iq3_sparse = sparse && cap_entries >= 16 && cap_entries <= 128;
 #endif
     const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 20 ||
@@ -7948,7 +7903,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 21:
 #if !defined(__HIPCC__)
                 if (iq3_pipe) {
-                    launch_pdl(native_gu_fused_kernel<21, 256, false, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    // Three and four rows favored the original gate/up in the sm_86 replay.
+                    if (iq3_sparse && (cap_entries == 16 || cap_entries >= 40))
+                        launch_pdl(iq3_sparse_kernel<true>, gl, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, (void*) hq);
+                    else launch_pdl(native_gu_fused_kernel<21, 256, false, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
                     break;
                 }
 #endif
@@ -8152,7 +8110,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 21:
 #if !defined(__HIPCC__)
                 if (iq3_pipe) {
-                    launch_pdl(native_down_lds_kernel<21, 256, false, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    if (iq3_sparse)
+                        launch_pdl(iq3_sparse_kernel<false>, gl, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, (void*) out);
+                    else launch_pdl(native_down_lds_kernel<21, 256, false, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                     break;
                 }
 #endif

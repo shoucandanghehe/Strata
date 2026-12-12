@@ -78,9 +78,9 @@ struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 
 #if !defined(STRATA_USE_HIP)
-/// Two eight-column blocks, one load of each tiled Q4/Q8 weight. The second block has its own planes and destinations.
-void df2_gemm_pair(const Df2Mat* mats, float* const* second_out, int n, const void* aq, const float* ad,
-                   const void* bq, const float* bd, int n_in, void* stream);
+/// Eight columns per block. Each tile reads the weights once for several independent blocks.
+struct Df2Block { const void* q; const float* d; float* y[3]; };
+void df2_gemm_group(const Df2Mat* mats, int n, const Df2Block* blocks, int count, int n_in, void* stream);
 /// Pack two disjoint ranges of verifier taps directly into planar codes. Device layout: {first_count, first_row, second_row}.
 void df2_quant_pair(const float* taps, const int32_t* layout, int K, int rows, void* xq, float* xd, void* stream);
 struct Df2Ring { void* k; void* v; int64_t* tags; const int32_t* epoch; };

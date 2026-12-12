@@ -361,7 +361,7 @@ in memory, two successive steps cover all 16. Their states stay in place between
 create many different graph shapes.
 Only requests with compatible speed projection settings run together.
 
-Three independent switches are available for testing:
+These options are available for testing:
 
 - `STRATA_V3_PACK=1` lets several prompts share one forward pass. Each generating request can join
   with its next known input. The projections and expert work run together. Attention, recurrent state,
@@ -378,6 +378,20 @@ Three independent switches are available for testing:
   sm_86 with Qwen4 IQ2_S, IQ3_XXS and IQ3_S expert pairs. Up to 64 rows, one pair of warps works on
   each group of 16 rows while other warps unpack weights. Larger groups keep the full tile.
   This switch also works on a single prompt.
+- `STRATA_V3_PACK_SPEC=1` with `STRATA_V3_PACK=1` uses spare rows for draft tokens in the same
+  forward pass as incoming prompts. Each request commits its own accepted prefix. The remaining
+  output limit, mapped KV space and staging capacity bound the proposals.
+- `STRATA_V3_DRAFT_GROUP=1` lets ready CUDA requests share DFlash2 projections. It needs BF16
+  draft rings and DP4A block projections. Groups use the current requests' positions and histories,
+  including after a short request finishes. A lone request keeps its usual graph.
+- `STRATA_V3_COST=1` tries equal draft depths for concurrent decode and tracks committed tokens
+  per millisecond at each depth and batch size. This lets requests reuse CUDA graphs. Time already
+  spent waiting counts against `STRATA_V3_PACK_MS` when choosing the next depth and mixed chunk.
+- `STRATA_V3_QSA_GROUPS=1` with `STRATA_BATCH_QSA_STREAM_OPT=1` scores multiple requests'
+  attention indexes together. Each request still resolves its KV pages in turn. This also enables
+  contiguous slot runs unless `STRATA_BATCH_SLOT_RUNS` is set explicitly.
+- `STRATA_IQ3_SPARSE=1` with `STRATA_IQ3_PIPE=1` reuses quantized activations in registers for IQ3_S
+  experts with one or two routed rows in Qwen4 35B verification windows of 2 to 16 rows.
 
 `/metrics` shows the row budget in `live.batch_rows`, the number of reusable request addresses in
 `live.resident_count`, and the work assigned to them in `live.slots`. The address count can stay high

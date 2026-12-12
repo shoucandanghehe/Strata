@@ -179,6 +179,18 @@ int main() {
         group = coalesced.pack(requests, 5, 16);
         check(group.prompt_rows == 4 && std::all_of(group.reads.begin(), group.reads.end(), [](auto r) { return r.rows > 0; }),
               "a non-divisible small budget still assigns each selected lane at least one row");
+        const auto now = BSlot::Clock::now();
+        requests[0].last_output = now - std::chrono::milliseconds(152);
+        check(coalesced.pack(requests, 2048, 16, now).prompt_rows == 64,
+              "time already spent waiting reduces the next mixed read");
+        coalesced.measured(3, 1, 3, 10);
+        coalesced.measured(3, 2, 6, 15);
+        coalesced.measured(3, 3, 7, 20);
+        check(coalesced.decode_depth(3, 3, 0) == 2 && coalesced.decode_depth(3, 3, 180) == 1,
+              "choose accepted outputs per millisecond within the remaining wait budget");
+        coalesced.measured(3, 2, 3, 20);
+        check(coalesced.decode_depth(3, 3, 0) == 3 && coalesced.decode_depth(3, 1, 0) == 1,
+              "rejections change the best window without exceeding a request's remaining output");
         requests[2].stop = true;
         check(coalesced.pack(requests, 2048, 16).reads.empty(), "process cancellation before collecting segment pointers");
         requests[2].stop = false;

@@ -24,7 +24,7 @@
 #include <memory>
 #include <string>
 
-namespace strata::core { class PeerExperts; }
+namespace strata::core { class PeerExperts; class Verifier; }
 namespace strata::kernels::cpu { class ExpertPool; }
 #ifdef STRATA_WITH_LOOP
 namespace strata::kernels { struct LoopVisit; }
@@ -267,11 +267,13 @@ public:
         decltype(on_taps) taps;
         const float* const* embeddings = nullptr;  ///< indexed by absolute cell in this request
         const int32_t* mrope = nullptr;             ///< this request's device position table
+        int verify_slot = -1;                      ///< slot ID for a decode run; -1 for ordinary prompt rows
     };
     /// One packed single-GPU chunk. Segments must own distinct slots of the initialized layout; tokens are concatenated
     /// in segment order. The batch fits tap_capacity(); callbacks receive their rows at absolute slot positions.
+    /// With verifier, multi-row decode runs leave a prefix to commit after sampling; single rows still commit in place.
     bool run_slot_batch(const std::vector<SlotSegment>& segments, const std::vector<int64_t>& tokens,
-                        bool block_input, std::string& err);
+                        bool block_input, std::string& err, core::Verifier* verifier = nullptr);
     /// Device residuals [packed rows][hc][n_embd]; valid until the next run.
     const float* slot_residuals() const;
 
@@ -422,6 +424,8 @@ private:
         const decltype(on_taps)& taps;
         const float* const* embeddings;
         const std::vector<SlotSegment>* segments = nullptr;
+        core::Verifier* verifier = nullptr;
+        const std::vector<int>* verify_first = nullptr;   ///< first verifier row by segment; -1 for eager segments
     };
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot = nullptr);
     bool drain_pipeline(std::string& err);

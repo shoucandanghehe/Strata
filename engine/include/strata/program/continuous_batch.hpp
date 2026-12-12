@@ -47,6 +47,7 @@ struct BSlot {
     int64_t reply0 = 0;   // first token covered by the penalty window
     int pen_n = 0;
     Clock::time_point t0;
+    Clock::time_point last_output{};
 
     std::array<int32_t, kernels::kVerifyMaxT> draft{};
     std::array<float, kernels::kVerifyMaxT> dprob{};
@@ -194,6 +195,34 @@ public:
             while (slice <= chunk / 2 && slice * 2 * ms_per_row <= window_ms) slice *= 2;
         return std::min(slice, available);
     }
+    // Equal-depth runs reuse the same captured graph instead of making a new
+    // graph for each combination of proposal lengths. Learn the yield including
+    // rejections and the cost at the current concurrency, not solo latency.
+    int decode_depth(int active, int depth, double waited_ms) const {
+        const int limit = std::min(depth, (int) kernels::kVerifyNarrowT);
+        int best = 1;
+        double rate = 0.0;
+        for (int d = limit; d > 0; --d) {
+            const auto& t = decode[active][d];
+            if (!t.windows) {
+                if (waited_ms < pack_ms) return d;
+                continue;
+            }
+            if (d > 1 && waited_ms + t.ms / t.windows > pack_ms) continue;
+            if (t.outputs > rate * t.ms) {
+                rate = t.outputs / t.ms;
+                best = d;
+            }
+        }
+        return best;
+    }
+    void measured(int active, int depth, int outputs, double ms) {
+        auto& t = decode[active][depth];
+        ++t.windows;
+        t.outputs += outputs;
+        t.ms += ms;
+    }
+
     struct Slice {
         size_t lane;
         int64_t rows;
@@ -204,10 +233,12 @@ public:
         int64_t prompt_rows = 0;
     };
 
-    // Share one chunk among independent readers. A generating request contributes
-    // its committed input only: speculative rows need the verifier's rollback state.
-    Pack pack(const std::vector<BSlot>& lanes, int64_t chunk, int heads) const {
+    // Give each generating request its input row first. The verifier can use
+    // space left after the read budget for proposals that it can roll back.
+    Pack pack(const std::vector<BSlot>& lanes, int64_t chunk, int heads,
+              BSlot::Clock::time_point now = {}) const {
         Pack plan;
+        double left_ms = pack_ms;
         for (size_t i = 0; i < lanes.size(); ++i) {
             const size_t b = (cursor + i) % lanes.size();
             const auto& s = lanes[b];
@@ -215,7 +246,11 @@ public:
             // First let the verifier retire cancellations and sample ready tails.
             if (s.stop || (s.rd_on && !s.body_rows())) return {};
             if (s.rd_on) plan.reads.push_back({b, 0});
-            else plan.decode.push_back(b);
+            else {
+                plan.decode.push_back(b);
+                if (now > s.last_output && s.last_output != BSlot::Clock::time_point{})
+                    left_ms = std::min(left_ms, pack_ms - std::chrono::duration<double, std::milli>(now - s.last_output).count());
+            }
         }
         if (plan.reads.empty() || plan.reads.size() + plan.decode.size() < 2 ||
             (int) plan.decode.size() > heads) return {};
@@ -228,7 +263,7 @@ public:
             const int64_t tile = bulk_floor();
             int64_t slice = tile * (int64_t) plan.reads.size();
             if (ms_per_row > 0) {
-                const double rows = std::min<double>(budget, pack_ms / ms_per_row);
+                const double rows = std::clamp(left_ms / ms_per_row, 0.0, (double) budget);
                 slice = std::max<int64_t>(tile, (int64_t) rows / tile * tile);
             }
             budget = std::min(budget, std::max<int64_t>(slice, plan.reads.size()));
@@ -264,6 +299,8 @@ public:
     int pack_ms = 200;
 private:
     int64_t bulk_floor() const { return std::max<int64_t>(kernels::kVerifyNarrowT, short_read); }
+    struct DecodeCost { int64_t windows = 0, outputs = 0; double ms = 0; };
+    DecodeCost decode[kernels::kVerifyMaxT + 1][kernels::kVerifyNarrowT + 1]{};
     size_t cursor = 0;
     double ms_per_row = 0, window_ms = 0, decode_due_ms = 0;
 };

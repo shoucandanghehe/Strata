@@ -1146,10 +1146,11 @@ __device__ __forceinline__ uint32_t df2_u4x4_to_s8x4(uint32_t q) {
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 // The block projections use DP4A, not the context's TC reduction order. Each warp
-// reuses its two weight rows across both slots without concatenating their activations.
-template <bool Q4>
-__global__ void gemm_pair_kernel(Df2Segs segs, Df2Segs second, const int4* aq, const float* ad,
-                                 const int4* bq, const float* bd, int n_in) {
+// reuses its two weight rows across 16..32 columns without packing activations or outputs.
+template <int S> struct Df2BlockTile { Df2Block block[S]; };
+
+template <bool Q4, int S>
+__global__ void gemm_group_kernel(Df2Segs segs, Df2BlockTile<S> tile, int n_in) {
 #if STRATA_DF2_TC_SM80
     constexpr int R = 2;
     const int lane = threadIdx.x & 31;
@@ -1159,7 +1160,7 @@ __global__ void gemm_pair_kernel(Df2Segs segs, Df2Segs second, const int4* aq, c
     const int nb = n_in / 32;
     const int8_t* wq = sg.q + (size_t) (group - sg.row0) * (Q4 ? n_in / 2 : n_in);
     const __half* wd = sg.d + (size_t) (group - sg.row0) * nb;
-    float acc[2][R][8] = {};
+    float acc[S][R][8] = {};
     for (int st = 0; st < n_in / 512; ++st) {
         int4 w[R];
         float dw[R];
@@ -1176,12 +1177,12 @@ __global__ void gemm_pair_kernel(Df2Segs segs, Df2Segs second, const int4* aq, c
             dw[r] = __half2float(wd[idx >> 1]);
         }
 #pragma unroll
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < S; ++s) {
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 const int idx = c * (n_in / 16) + st * 32 + lane;
-                const int4 x = (s ? bq : aq)[idx];
-                const float dx = (s ? bd : ad)[idx >> 1];
+                const int4 x = static_cast<const int4*>(tile.block[s].q)[idx];
+                const float dx = tile.block[s].d[idx >> 1];
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     int sum = STRATA_DP4A(w[r].x, x.x, 0);
@@ -1193,8 +1194,14 @@ __global__ void gemm_pair_kernel(Df2Segs segs, Df2Segs second, const int4* aq, c
             }
         }
     }
-    df2_reduce_store_cols<R>(acc[0], lane, 8, sg, row - sg.row0);
-    df2_reduce_store_cols<R>(acc[1], lane, 8, df2_pick(second, group), row - sg.row0);
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+        Df2Seg out = sg;
+        out.y = tile.block[s].y[0];
+        if (segs.n > 1 && group >= segs.s[1].row0) out.y = tile.block[s].y[1];
+        if (segs.n > 2 && group >= segs.s[2].row0) out.y = tile.block[s].y[2];
+        df2_reduce_store_cols<R>(acc[s], lane, 8, out, row - sg.row0);
+    }
 #endif
 }
 #endif
@@ -2415,19 +2422,31 @@ static Df2Segs gemm_segments(const Df2Mat* mats, int n, int n_in, int ncols, int
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-void df2_gemm_pair(const Df2Mat* mats, float* const* second_out, int n, const void* aq, const float* ad,
-                   const void* bq, const float* bd, int n_in, void* stream) {
+template <int S>
+static void gemm_group_tile(const Df2Segs& segs, const Df2Block* blocks, int rows, int n_in, bool q4, cudaStream_t cs) {
+    Df2BlockTile<S> tile;
+    for (int s = 0; s < S; ++s) tile.block[s] = blocks[s];
+    if (q4)
+        gemm_group_kernel<true><<<rows / 8, 128, 0, cs>>>(segs, tile, n_in);
+    else
+        gemm_group_kernel<false><<<rows / 8, 128, 0, cs>>>(segs, tile, n_in);
+    check("gemm_group");
+}
+
+void df2_gemm_group(const Df2Mat* mats, int n, const Df2Block* blocks, int count, int n_in, void* stream) {
+    if (count < 2) throw std::invalid_argument("df2_gemm_group: expected at least two blocks");
     int rows;
     const Df2Segs segs = gemm_segments(mats, n, n_in, 8, rows);
-    Df2Segs second = segs;
-    for (int i = 0; i < n; ++i) second.s[i].y = second_out[i];
-    const auto* a = static_cast<const int4*>(aq);
-    const auto* b = static_cast<const int4*>(bq);
-    if (mats[0].q4)
-        gemm_pair_kernel<true><<<rows / 8, 128, 0, (cudaStream_t) stream>>>(segs, second, a, ad, b, bd, n_in);
-    else
-        gemm_pair_kernel<false><<<rows / 8, 128, 0, (cudaStream_t) stream>>>(segs, second, a, ad, b, bd, n_in);
-    check("gemm_pair");
+    const auto cs = static_cast<cudaStream_t>(stream);
+    // Keep the register tile bounded and never pad an odd group or leave a solo tail.
+    while (count) {
+        const int tile = count == 5 ? 3 : std::min(count, 4);
+        if (tile == 4) gemm_group_tile<4>(segs, blocks, rows, n_in, mats[0].q4, cs);
+        else if (tile == 3) gemm_group_tile<3>(segs, blocks, rows, n_in, mats[0].q4, cs);
+        else gemm_group_tile<2>(segs, blocks, rows, n_in, mats[0].q4, cs);
+        count -= tile;
+        blocks += tile;
+    }
 }
 
 void df2_quant_pair(const float* taps, const int32_t* layout, int K, int rows, void* xq, float* xd, void* stream) {

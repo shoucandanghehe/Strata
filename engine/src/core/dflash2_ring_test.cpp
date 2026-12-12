@@ -12,7 +12,7 @@
 //   5 evicted    : a stash too small to keep A: the resume is cold (missing rows reported, *cold set)
 //   6 runtime    : move committed state and wrapped deferred taps to a clone with an existing draft graph
 //   7 pair       : two-slot graphs against independent slot graphs, including a changed row split on replay and log rebuild
-//   8 group      : uneven context-only ranges on three slots, then a solo draft without replay or deferred taps
+//   8 group      : uneven context updates, reordered grouped drafts, then a solo draft without replay or deferred taps
 // Exit 0 when every assertion holds.
 #include "strata/core/dflash2.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -215,11 +215,15 @@ bool group_test(Dflash2Drafter& a, Dflash2Drafter& b, float* dev, std::string& e
     if (!c.clone_alloc(b, err) || !c.clone_bind(b, err)) return false;  // a clone of an already active clone
     check(!c.clone_alloc(b, err) && !c.clone_bind(b, err), "cannot overwrite a live clone's allocations or binding");
     err.clear();
-    D* slots[] = {&a, &b, &c};
-    D refs[3];
-    const int64_t start[] = {0, D::kRing - 1, (1 << 20) - D::kRing - 1};
-    int64_t pos[] = {start[0], start[1], start[2]};
-    for (int s = 0; s < 3; ++s) {
+    D extra[2];
+    for (auto& d : extra)
+        if (!d.clone_alloc(a, err) || !d.clone_bind(a, err)) return false;
+    D* slots[] = {&a, &b, &c, &extra[0], &extra[1]};
+    D refs[5];
+    const int64_t start[] = {0, D::kRing - 1, (1 << 20) - D::kRing - 1, 19, 2038};
+    int64_t pos[5];
+    for (int s = 0; s < 5; ++s) {
+        pos[s] = start[s];
         auto& d = *slots[s];
         d.reset();
         if (s == 1) d.reset();
@@ -231,7 +235,7 @@ bool group_test(Dflash2Drafter& a, Dflash2Drafter& b, float* dev, std::string& e
     std::vector<float> taps((size_t) T * width);
     struct Range { int slot, first, count; };
     auto round = [&](std::initializer_list<Range> ranges, bool resume) {
-        D::ContextInput group[3];
+        D::ContextInput group[5];
         int n = 0;
         std::fill(taps.begin(), taps.end(), -7.0f);  // rejected / unrelated verifier rows
         for (auto [s, first, count] : ranges) {
@@ -269,14 +273,40 @@ bool group_test(Dflash2Drafter& a, Dflash2Drafter& b, float* dev, std::string& e
             }
             pos[s] = end;
         }
+        if (n > 1 && D::Pair(a, b, dev).supported()) {
+            D::DraftInput inputs[5];
+            int32_t tokens[5][D::kDrafts];
+            float probs[5][D::kDrafts];
+            int i = 0;
+            for (const auto& range : ranges) {
+                const int s = range.slot;
+                inputs[i++] = {slots[s], pos[s], (int32_t) (pos[s] % 17 + s), tokens[s], probs[s]};
+            }
+            if (!D::draft_group(inputs, n, err)) return false;
+            for (const auto& range : ranges) {
+                const int s = range.slot;
+                int32_t expected[D::kDrafts];
+                float expected_probs[D::kDrafts];
+                std::vector<float> rows, expected_rows;
+                if (!refs[s].draft_current(pos[s], (int32_t) (pos[s] % 17 + s), expected, expected_probs, err) ||
+                    !slots[s]->debug_rows(rows, err) || !refs[s].debug_rows(expected_rows, err)) return false;
+                check(rows == expected_rows && !std::memcmp(tokens[s], expected, sizeof(expected)) &&
+                      !std::memcmp(probs[s], expected_probs, sizeof(expected_probs)),
+                      "grouped block rows, draft IDs and probabilities match the independent slot");
+            }
+        }
         return true;
     };
     for (int rows = T; rows >= 4; rows /= 2)
         if (!round({{2, rows - 1, 1}, {0, 1, rows - 2}, {1, 0, 1}}, false)) return false;
     if (!round({{1, 4, 2}, {2, 0, 1}, {0, 7, 1}}, true) ||
-        !round({{0, 6, 1}, {2, 2, 1}}, false) || !round({{2, 5, 1}}, true)) return false;
+        !round({{0, 6, 1}, {2, 2, 1}}, false) ||
+        !round({{0, 0, 1}, {1, 1, 1}, {2, 2, 1}, {3, 3, 1}, {4, 4, 1}}, false) ||
+        !round({{4, 4, 1}, {1, 0, 2}, {0, 2, 1}, {2, 3, 1}, {3, 5, 3}}, false) ||
+        !round({{1, 1, 1}, {3, 3, 2}, {2, 2, 1}, {4, 5, 1}, {0, 0, 1}}, false) ||
+        !round({{2, 5, 1}}, true)) return false;
 
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < 5; ++s) {
         auto& d = *slots[s];
         std::vector<float> kv, expected;
         std::vector<int64_t> tags, expected_tags;

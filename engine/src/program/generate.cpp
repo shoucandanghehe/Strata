@@ -17478,6 +17478,9 @@ int main(int argc, char** argv) {
 #else
         const bool dynamic_slot_vision = false;
 #endif
+        const bool pack_spec = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_PACK_SPEC"));
+        const bool group_draft = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_DRAFT_GROUP"));
+        const bool cost_windows = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_COST"));
         const bool cache_prompt_end = v3 && dynamic_prefix_cache && o.prompt_cache > 1 &&
             strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_CACHE_TAIL"));
         int64_t slot_mrope_stride = o.max_context + strata::kernels::kVerifyMaxT;
@@ -19514,8 +19517,7 @@ int main(int argc, char** argv) {
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
-        auto batch_step = [&](const strata::program::ContinuousBatch::Pack* packed = nullptr,
-                              Clock::time_point packed_start = {}) -> bool {
+        auto batch_step = [&](const strata::program::ContinuousBatch::Pack* packed = nullptr) -> bool {
         retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -19573,22 +19575,17 @@ int main(int argc, char** argv) {
             int solo_draft_slot = -1, solo_lookup_n = 0, solo_match = 0;
             int32_t lookup[strata::kernels::kVerifyMaxT];
             Clock::time_point solo_round_start;
-            if (packed) {
-                // The prompt kernel has already advanced each of these slots by
-                // its one known input. Only the output head is still outstanding.
-                for (size_t b : packed->decode) {
-                    first[A] = S;
-                    nrow[A] = 1;
-                    active[A++] = (int) b;
-                    rows[S] = (int) b;
-                    tok[S] = bs[b].x;
-                    pos[S++] = bs[b].p;
-                }
-                nact_all = A;
-            } else if (batch_df2) {
+            const auto plan_start = cost_windows ? Clock::now() : Clock::time_point{};
+            const auto captures = cost_windows ? strata::core::Verifier::graphs_made() : 0;
+            int priced_depth = 0;
+            if (batch_df2 && (!packed || (pack_spec && !packed->decode.empty()))) {
                 int act_ids[strata::kernels::kBatchMaxSlots] = {}, nact = 0;
-                for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
-                    if (bs[b].active && !schedule.bulk(bs[b])) act_ids[nact++] = (int) b;
+                for (size_t b = 0; b < bs.size() && nact < (int) std::size(act_ids); ++b)
+                    if (bs[b].active && !(packed ? bs[b].rd_on : schedule.bulk(bs[b]))) act_ids[nact++] = (int) b;
+                if (packed) {
+                    const int64_t available = std::min(sp.chunk(), sp.tap_capacity()) - packed->prompt_rows;
+                    win_cap = (int) std::min<int64_t>(win_cap, available);
+                }
                 nact_all = nact;
                 if (v3) {
                     // --lookup-max-t can be much wider than --spec. It is a suffix
@@ -19596,7 +19593,7 @@ int main(int argc, char** argv) {
                     const int speculation = wide_drafts && nact > 1 ? v3_rows : S_mtp_wide;
                     win_cap = schedule.window_rows(nact, win_cap, speculation);
                 }
-                solo_verify = batch_solo_verify && nact == 1 && !in_prompt_read && !bs[(size_t) act_ids[0]].rd_on;
+                solo_verify = !packed && batch_solo_verify && nact == 1 && !in_prompt_read && !bs[(size_t) act_ids[0]].rd_on;
                 if (solo_verify && solo_draft_policy && act_ids[0] < (int) std::size(df2_extra)) {
                     solo_draft_slot = act_ids[0];
                     solo_round_start = Clock::now();
@@ -19622,7 +19619,9 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const int64_t output = strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1;
-                    const int64_t context = (int64_t) o.max_context - q.p - 2;
+                    // Packed rows may only use the writable extent acquired before collecting the segments.
+                    const int64_t context = std::min<int64_t>((int64_t) o.max_context - q.p - 2,
+                                                              packed ? q.pool_cells - q.p - 1 : INT64_MAX);
                     const int max_sfx = (int) std::max<int64_t>(0, std::min<int64_t>(
                         {share, output, context, (int) q.draft.size() - 1}));
                     const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
@@ -19672,11 +19671,54 @@ int main(int argc, char** argv) {
                         if (b < 64) df2_extra[b] = snapped;
                     }
                 }
+                if (cost_windows && !packed && distribute) {
+                    int depth = win_cap / nact;
+                    double waited = 0;
+                    for (int k = 0; k < nact; ++k) {
+                        const auto& q = bs[act_ids[k]];
+                        depth = std::min(depth, limits[k] + 1);
+                        if (q.last_output != Clock::time_point{}) waited = std::max(waited, msd(q.last_output, plan_start));
+                    }
+                    priced_depth = schedule.decode_depth(nact, depth, waited);
+                }
 #if defined(STRATA_HAVE_DFLASH2)
+                auto draft_ready = [&](int b) {
+                    auto& q = bs[b];
+                    q.draft_ready = true;
+                    if (!distribute && b != solo_draft_slot && df2_conf > 0.0) {
+                        double chain = 1.0;
+                        int keep_n = 0;
+                        while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+                        df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b]);
+                    }
+                };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (group_draft && nact > 1 && spare > 0 && priced_depth != 1) {
+                    using Draft = strata::core::Dflash2Drafter;
+                    Draft::DraftInput inputs[strata::kernels::kVerifyMaxT];
+                    int owners[strata::kernels::kVerifyMaxT], count = 0;
+                    for (int k = 0; k < nact; ++k) {
+                        const int b = act_ids[k];
+                        auto& q = bs[b];
+                        if (q.rd_on || q.draft_ready || used_sfx[b] || !(distribute ? limits[k] : df2_extra[b]) ||
+                            !slot_df2[b]->can_draft_current(q.p)) continue;
+                        owners[count] = b;
+                        inputs[count++] = {slot_df2[b].get(), q.p, q.x, q.draft.data(), q.dprob.data()};
+                    }
+                    if (Draft::supports_draft_group(inputs, count)) {
+                        if (!Draft::draft_group(inputs, count, err)) {
+                            std::printf("ERR grouped DFlash2: %s\n", err.c_str());
+                            return false;
+                        }
+                        if (trace) std::fprintf(stderr, "strata trace: DFlash2 draft group %d\n", count);
+                        for (int i = 0; i < count; ++i) draft_ready(owners[i]);
+                    }
+                }
+#endif
                 for (int k = 0; k < nact; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    if (q.rd_on || b >= 64 || q.draft_ready || used_sfx[b]) continue;
+                    if (priced_depth == 1 || q.rd_on || b >= 64 || q.draft_ready || used_sfx[b]) continue;
                     if ((distribute ? limits[k] : df2_extra[b]) == 0) continue;
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     if (b == solo_draft_slot && d.has_deferred() && d.deferred_hi() == q.p) {
@@ -19712,16 +19754,15 @@ int main(int argc, char** argv) {
                     }
                     d.clear_deferred();
                     for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) q.draft.size(); ++j) { q.draft[(size_t) j] = dd[j]; q.dprob[(size_t) j] = pp[j]; }
-                    q.draft_ready = true;
-                    if (!distribute && b != solo_draft_slot && df2_conf > 0.0) {
-                        double chain = 1.0;
-                        int keep_n = 0;
-                        while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
-                        df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b]);
-                    }
+                    draft_ready(b);
                 }
 #endif
-                if (distribute) {
+                if (priced_depth) {
+                    for (int k = 0; k < nact; ++k) {
+                        const int b = act_ids[k];
+                        df2_extra[b] = bs[b].draft_ready ? priced_depth - 1 : 0;
+                    }
+                } else if (distribute) {
                     strata::program::batch_groups::Df2Chain chains[strata::kernels::kVerifyMaxT];
                     for (int k = 0; k < nact; ++k) {
                         const BSlot& q = bs[(size_t) act_ids[k]];
@@ -19759,9 +19800,10 @@ int main(int argc, char** argv) {
             // budget, resume from the first unserved request on the next turn.
             const size_t saved_next_slot = next_slot;
             const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
-            for (size_t offset = 0; !packed && offset < bs.size(); ++offset) {
+            for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
-                if (!bs[(size_t) b].active || schedule.bulk(bs[(size_t) b])) continue;
+                const auto& slot = bs[(size_t) b];
+                if (!slot.active || (packed ? slot.rd_on : schedule.bulk(slot))) continue;
                 const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
                 if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
@@ -19785,6 +19827,66 @@ int main(int argc, char** argv) {
                 }
             }
             if (!packed && (batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            Clock::time_point packed_start;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (packed) {
+                using Segment = strata::prefill::Prefill::SlotSegment;
+                std::vector<Segment> segments;
+                std::vector<int64_t> tokens;
+                segments.reserve(packed->reads.size() + packed->decode.size());
+                tokens.reserve((size_t) packed->prompt_rows + S);
+                auto add = [&](size_t lane, int64_t count) -> Segment& {
+                    const auto& s = bs[lane];
+                    tokens.push_back(s.x);
+                    const auto* rope = request_positions ? request_positions + 3 * slot_mrope_stride * lane : nullptr;
+                    segments.push_back({bslot_ss[0][lane].get(), count, s.p, {}, nullptr, rope});
+                    return segments.back();
+                };
+                for (const auto& part : packed->reads) {
+                    const auto& s = bs[part.lane];
+                    auto& seg = add(part.lane, part.rows);
+                    const auto from = s.rd.begin() + s.rd_at;
+                    tokens.insert(tokens.end(), from, from + (part.rows - 1));
+                    if (s.vision) seg.embeddings = s.vision->rows.data();
+                    if ((int64_t) (s.rd.size() - s.rd_at) - part.rows < strata::core::Dflash2Drafter::kRing) {
+                        seg.taps = [&, lane = part.lane](const float* x, int64_t n, int64_t p, std::string& why) {
+                            return slot_df2[lane]->context(x, n, p, why);
+                        };
+                    }
+                }
+                for (int a = 0; a < A; ++a) {
+                    const int at = first[a];
+                    auto& seg = add(active[a], nrow[a]);
+                    if (S > A) seg.verify_slot = active[a];
+                    tokens.insert(tokens.end(), tok + at + 1, tok + at + nrow[a]);
+                    seg.taps = [&, at](const float* x, int64_t count, int64_t, std::string& why) {
+                        return ver.stage_prefilled_tap(at, x, why, (int) count);
+                    };
+                }
+                const auto code = cudaStreamSynchronize((cudaStream_t) ver.stream());
+                if (code != cudaSuccess) {
+                    std::printf("ERR batch prompt: %s\n", cudaGetErrorString(code));
+                    return false;
+                }
+                strata::core::progress_beat();
+                auto& busy = strata::core::progress().busy;
+                const bool was_busy = busy.exchange(true);
+                packed_start = Clock::now();
+                if (!sp.run_slot_batch(segments, tokens, o.draft_tap_block, err, S > A ? &ver : nullptr)) {
+                    std::printf("ERR packed prompt: %s\n", err.c_str());
+                    return false;
+                }
+                const double elapsed = msd(packed_start, Clock::now());
+                schedule.consumed(packed->reads.front().lane, packed->prompt_rows, elapsed);
+                if (dynamic_prefix_cache && packed->prompt_rows >= strata::core::SpillCost::kMinTokens)
+                    spill_cost.saw_prompt(packed->prompt_rows, elapsed);
+                if (trace)
+                    std::fprintf(stderr, "strata trace: packed prefill: %zu readers, %lld prompt rows, %d decode rows, %.2f ms\n",
+                                 packed->reads.size(), (long long) packed->prompt_rows, S, elapsed);
+                busy.store(was_busy);
+                strata::core::progress_beat();
+            }
+#endif
             if (S == 0) return true;
             bool fixed = fixed_graph && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
@@ -19873,7 +19975,7 @@ int main(int argc, char** argv) {
                 ? ver.run_solo_slot(active[0], S, tok, pos[0], win_pool_fn, win_pool_user, outb, err)
                 : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
             if (!ran || drive.d.failed) {
-                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
+                if (!packed && batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
                     batch_df2_win_cap = S - 1;
                     std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
                                  S, batch_df2_win_cap);
@@ -19927,6 +20029,10 @@ int main(int argc, char** argv) {
                 return v != nullptr ? v[0] != '0' : (v2 || g_nv8211_main);
 #endif
             }();
+            if (packed && S > A && !ver.commit_prefilled_prefixes(keep.data(), err)) {
+                std::printf("ERR packed commit: %s\n", err.c_str());
+                return false;
+            }
             const bool async_commit_active = !packed && (solo_verify || (batch_mtp && batch_async_commit));
             if (!packed && !(solo_verify ? ver.commit_solo_slot(active[0], keep[active[0]], err)
                               : async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
@@ -20002,7 +20108,8 @@ int main(int argc, char** argv) {
             using Drafter = strata::core::Dflash2Drafter;
             const bool pair_window = df2_pair && A == 2 && active[0] < 2 && active[1] < 2 &&
                                      keep[0] + keep[1] <= Drafter::kRows;
-            const bool group_context = v3 && df2_prefill_tap_stride && nact_all >= win_cap;
+            const bool group_context = v3 && df2_prefill_tap_stride &&
+                                       (nact_all >= win_cap || (group_draft && A > 1));
             Drafter::ContextInput context_rows[strata::kernels::kVerifyMaxT];
             int n_context = 0;
             int pair_row[2] = {-1, -1};
@@ -20110,6 +20217,7 @@ int main(int argc, char** argv) {
                         std::printf("BT %d %d\n", client_of(b), (int) y);
                     }
                     ++sl.produced;
+                    if (cost_windows) sl.last_output = Clock::now();
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
@@ -20365,6 +20473,11 @@ int main(int argc, char** argv) {
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             if (v2 && !packed) schedule.verified(msd(w0, w3), S > prompt_rows);
+            if (priced_depth && S == priced_depth * A && captures == strata::core::Verifier::graphs_made()) {
+                int committed = 0;
+                for (int a = 0; a < A; ++a) committed += keep[active[a]];
+                schedule.measured(A, priced_depth, committed, msd(plan_start, w3));
+            }
             pc.window(S, A);
             if (!batch_on() && bt_windows > 0) {
                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
@@ -21380,7 +21493,7 @@ int main(int argc, char** argv) {
             return pmtp_settle();
         };
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-        auto advance_reader = [&](size_t b, const int64_t* tokens, int64_t n) {
+        auto advance_reader = [&](size_t b, const auto* tokens, int64_t n) {
             auto& sl = bs[b];
             sl.ids.insert(sl.ids.end(), tokens, tokens + n);
             slot_df2[b]->note_rows(sl.ids.data() + sl.p, n, sl.p);
@@ -21435,7 +21548,8 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_SYCL)
                     if (packed_prefill && bulk) {
                         // Taps have one shared staging area, sized at DFlash2 setup.
-                        auto pack = schedule.pack(bs, std::min(sp.chunk(), sp.tap_capacity()), batch_df2_win_cap);
+                        auto pack = schedule.pack(bs, std::min(sp.chunk(), sp.tap_capacity()), batch_df2_win_cap,
+                                                  cost_windows ? Clock::now() : Clock::time_point{});
                         if (!pack.reads.empty()) {
                             // Growing one lane can park a peer. Finish all reservations
                             // and recheck ownership before taking any session pointers.
@@ -21460,63 +21574,11 @@ int main(int argc, char** argv) {
                                 std::any_of(pack.decode.begin(), pack.decode.end(), [&](size_t d) { return !bs[d].active; }))
                                 continue;
                             if (ready) {
-                                using Segment = strata::prefill::Prefill::SlotSegment;
-                                std::vector<Segment> segments;
-                                std::vector<int64_t> tokens;
-                                segments.reserve(pack.reads.size() + pack.decode.size());
-                                tokens.reserve((size_t) pack.prompt_rows + pack.decode.size());
-                                auto add = [&](size_t lane, int64_t count) -> Segment& {
-                                    const auto& s = bs[lane];
-                                    tokens.push_back(s.x);
-                                    const auto* rope = request_positions ? request_positions + 3 * slot_mrope_stride * lane : nullptr;
-                                    segments.push_back({bslot_ss[0][lane].get(), count, s.p, {}, nullptr, rope});
-                                    return segments.back();
-                                };
+                                if (!batch_step(&pack)) return 1;
                                 for (const auto& part : pack.reads) {
-                                    const auto& s = bs[part.lane];
-                                    auto& seg = add(part.lane, part.rows);
-                                    const auto from = s.rd.begin() + s.rd_at;
-                                    tokens.insert(tokens.end(), from, from + (part.rows - 1));
-                                    if (s.vision) seg.embeddings = s.vision->rows.data();
-                                    if ((int64_t) (s.rd.size() - s.rd_at) - part.rows < strata::core::Dflash2Drafter::kRing) {
-                                        seg.taps = [&, lane = part.lane](const float* x, int64_t n, int64_t p, std::string& why) {
-                                            return slot_df2[lane]->context(x, n, p, why);
-                                        };
-                                    }
+                                    const auto& reader = bs[part.lane];
+                                    if (!advance_reader(part.lane, reader.rd.data() + reader.rd_at - 1, part.rows)) return 1;
                                 }
-                                for (size_t i = 0; i < pack.decode.size(); ++i) {
-                                    add(pack.decode[i], 1).taps = [&, i](const float* x, int64_t, int64_t, std::string& why) {
-                                        return ver.stage_prefilled_tap((int) i, x, why);
-                                    };
-                                }
-                                const auto code = cudaStreamSynchronize((cudaStream_t) ver.stream());
-                                if (code != cudaSuccess) {
-                                    std::printf("ERR batch prompt: %s\n", cudaGetErrorString(code));
-                                    return 1;
-                                }
-                                strata::core::progress_beat();
-                                auto& busy = strata::core::progress().busy;
-                                const bool was_busy = busy.exchange(true);
-                                const auto start = Clock::now();
-                                if (!sp.run_slot_batch(segments, tokens, o.draft_tap_block, err)) {
-                                    std::printf("ERR packed prompt: %s\n", err.c_str());
-                                    return 1;
-                                }
-                                const double elapsed = msd(start, Clock::now());
-                                schedule.consumed(pack.reads.front().lane, pack.prompt_rows, elapsed);
-                                if (dynamic_prefix_cache && pack.prompt_rows >= strata::core::SpillCost::kMinTokens)
-                                    spill_cost.saw_prompt(pack.prompt_rows, elapsed);
-                                if (trace)
-                                    std::fprintf(stderr, "strata trace: packed prefill: %zu readers, %lld prompt rows, %zu decode rows, %.2f ms\n",
-                                                 pack.reads.size(), (long long) pack.prompt_rows, pack.decode.size(), elapsed);
-                                if (!pack.decode.empty() && !batch_step(&pack, start)) return 1;
-                                size_t at = 0;
-                                for (const auto& part : pack.reads) {
-                                    if (!advance_reader(part.lane, tokens.data() + at, part.rows)) return 1;
-                                    at += part.rows;
-                                }
-                                busy.store(was_busy);
-                                strata::core::progress_beat();
                                 if (pack.decode.empty() && !schedule.finish_readers(bs, sp.chunk()) && !batch_step()) return 1;
                                 continue;
                             }

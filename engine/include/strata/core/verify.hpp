@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 
+namespace strata::prefill { class Prefill; }
 namespace strata::core {
 
 class PeerExperts;
@@ -329,12 +330,14 @@ public:
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
     /// V3, after single-device prefill: run just the head and each slot's sampler. Row t reads
-    /// residuals[offsets[t]] (hc*n_embd device floats) and belongs to slot rows[t]. No slot commit.
+    /// residuals[offsets[t]] (hc*n_embd device floats) and belongs to slot rows[t]. Multi-row runs recorded by
+    /// run_slot_batch need commit_prefilled_prefixes after the verdict; one-row runs have already committed.
     bool sample_prefilled_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos,
                                const float* residuals, const int* offsets, int32_t* out, std::string& err);
-    /// Keep one completed prefill tap [tap][n_embd] at packed window row `row` (not a slot ID).
+    /// Keep `count` completed prefill taps [row][tap][n_embd] starting at window row `row` (not a slot ID).
     /// The device source may be reused as soon as this returns.
-    bool stage_prefilled_tap(int row, const float* tap, std::string& err);
+    bool stage_prefilled_tap(int row, const float* tap, std::string& err, int count = 1);
+    bool commit_prefilled_prefixes(const int* keep, std::string& err);
     /// Single-device decode: use the solo graph with the slot's state, then commit its accepted prefix there.
     bool run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
@@ -593,6 +596,22 @@ private:
     std::vector<int> batch_key_;          ///< staged once for the window and its matching commit
     bool v2_batch_graphs_ = false;
     bool v3_requests_ = false;
+    friend class strata::prefill::Prefill;   // writes the replay inputs on the packed prefill stream
+    int prefilled_count_ = 0;               // rows in an outstanding packed speculative window
+    float* prefilled_hist(int row) const {
+        return hist_snap_ + (size_t) row * strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+    }
+    // The indexer's three rolling key cells and its last completed block position before the run. A speculative
+    // run owns at least two rows in the V3 tail arena; its second row has room for the block-position snapshot.
+    float* prefilled_tail(int row, int64_t qi) const {
+        return tail_snap_b_ + (row * g_->n_qsa_layers() + qi) * (g_->idx_block - 1) * g_->idx_key_dim;
+    }
+    int32_t* prefilled_block_pos(int row, int64_t qi) const {
+        return reinterpret_cast<int32_t*>(prefilled_tail(row + 1, qi));
+    }
+    float* prefilled_keys(int row, int64_t qi) const {
+        return idx_raw_L_ + (qi * max_t_ + row) * g_->idx_key_dim;
+    }
     strata::kernels::GdnRequest* h_gdn_runs_ = nullptr;
     strata::kernels::GdnRequests gdn_requests_;
     bool capture_gdn_commit(cudaGraphExec_t& exec, std::string& err);

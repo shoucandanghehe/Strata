@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (573)
+## Switches you can turn on (578)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -295,6 +295,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_IQ3S_MT1` | on / off | CPU | [DETAILS.md](DETAILS.md) |
 | `STRATA_IQ3S_WIDE` | number | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_IQ3_PIPE` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_IQ3_SPARSE` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_IQ512_FUSED_MAX` | number | CPU | - |
 | `STRATA_IQ_STAGE_GRID` | on / off | NVIDIA and AMD, Intel Arc | [GYRO.md](GYRO.md), [release-notes-0.2.2.md](release-notes-0.2.2.md), [README.md](bench-results/2026-10-04-community-rx-6800-windows/README.md) |
 | `STRATA_IQ_STAGE_TABLES` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
@@ -576,9 +577,13 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_V2_QSA_SCAN` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_V3` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_V3_CACHE_TAIL` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_V3_COST` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_V3_DRAFT_GROUP` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_V3_GRAPH_CACHE` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_V3_PACK` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_V3_PACK_MS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_V3_PACK_SPEC` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_V3_QSA_GROUPS` | on / off | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_V3_ROWS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_VERIFY_ALL_SLOTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_VERIFY_EARLY_PLE_FLAG` | number | NVIDIA and AMD | [release-notes-0.2.2.md](release-notes-0.2.2.md) |

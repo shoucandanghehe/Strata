@@ -181,6 +181,12 @@ public:
     bool can_draft_current(int64_t pos) const { return pos > 0 && have_ctx_ == pos && !has_deferred(); }
     bool draft_current(int64_t pos, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
 
+    /// A synchronous block-only round over distinct current slots of one pack. Caller owns the
+    /// decode thread and supplies kDrafts outputs per slot (probs may be null).
+    struct DraftInput { Dflash2Drafter* drafter; int64_t pos; int32_t anchor; int32_t* drafts; float* probs; };
+    static bool supports_draft_group(const DraftInput* inputs, int count);
+    static bool draft_group(const DraftInput* inputs, int count, std::string& err);
+
     /// Two fixed CUDA slots and a stable verifier tap buffer. The pair borrows both drafters
     /// (bind and set widths first); their ordinary graphs remain usable between paired rounds.
     class Pair {
@@ -239,11 +245,20 @@ private:
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs,
-              const uint8_t* xq, const float* xd, bool prefer_tc = false, Dflash2Drafter* peer = nullptr,
-              std::initializer_list<float*> peer_out = {});
+              const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* peer = nullptr);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* peer = nullptr);
-    bool record_selector(cudaStream_t cs, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, Dflash2Drafter* const* lanes = nullptr, int count = 1,
+                      bool packed_head = false);
+    void record_head(const void* weights, int vocab_rows, const void* xq, float* logits, int rows, cudaStream_t cs);
+    bool record_selector(cudaStream_t cs, std::string& err, const float* packed_logits = nullptr);
+#if !defined(STRATA_USE_HIP)
+    bool record_group_selectors(Dflash2Drafter* const* lanes, int count, cudaStream_t cs, std::string& err);
+    void invalidate_draft_group();
+    // At most one graph per pack. Reused across positions, epochs, anchors and permutations.
+    cudaGraphExec_t draft_group_graph_ = nullptr;
+    std::vector<Dflash2Drafter*> draft_group_lanes_;
+    bool draft_group_graph_oom_ = false;
+#endif
     bool record_graph(int n, const float* taps, std::string& err, Dflash2Drafter* peer);
     bool capture(cudaGraphExec_t& slot, int n, const float* taps, std::string& err, Dflash2Drafter* peer = nullptr, bool warmup = false);
     void graph_oom();
@@ -252,6 +267,7 @@ private:
     void read_round(int32_t* drafts, float* probs, const Dflash2Drafter& staging, int offset);
     bool alloc(std::string& err);
     size_t ring_plane_bytes() const { return (size_t) kRing * NKV_ * HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float)); }
+    size_t attention_partial_floats() const;
     bool transfer_runtime_ring(RuntimeImage::State& state, cudaMemcpyKind kind, std::string& err);
     void transfer_runtime_deferred(RuntimeImage::State& state, bool restore);
     struct Prof;

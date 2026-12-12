@@ -35477,6 +35477,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ3_SPARSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7818,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:393"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Reuse register-resident activations for short IQ3_S expert groups during Qwen4 verification.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ4XS512_MIN",
    "backends": [
     "cpu"
@@ -76945,6 +76975,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_V3_COST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17483,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:387"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Choose a common verification depth by the measured rate of committed tokens and remaining wait budget.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_V3_DRAFT_GROUP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17482,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:384"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Batch DFlash2 projections across ready V3 requests while keeping each draft ring private.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_V3_GRAPH_CACHE",
    "backends": [
     "cuda-hip"
@@ -77031,6 +77121,66 @@
    "status": "opt-in",
    "owner": "program",
    "note": "Set the target milliseconds for a mixed V3 prompt and decode pass.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_V3_PACK_SPEC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17481,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:381"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Verify draft rows in a packed prompt pass and commit each accepted prefix.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_V3_QSA_GROUPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1755,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:390"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Score attention indexes across V3 requests before resolving each request’s pages.",
    "retire_after": "",
    "retired_in": ""
   },

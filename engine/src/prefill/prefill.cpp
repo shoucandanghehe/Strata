@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/verify.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -4502,7 +4503,7 @@ bool Prefill::run_slot_chunk(core::SessionState& session, const std::vector<int6
 const float* Prefill::slot_residuals() const { return impl_->R; }
 
 bool Prefill::run_slot_batch(const std::vector<SlotSegment>& segments, const std::vector<int64_t>& tokens,
-                             bool block_input, std::string& err) {
+                             bool block_input, std::string& err, core::Verifier* verifier) {
     if (segments.empty() || tokens.size() > (size_t) impl_->T || next_ || stage_lb_ != 0 ||
         !impl_->g || (stage_le_ >= 0 && stage_le_ != impl_->g->n_layers)) {
         err = "prefill: a slot batch must fit one initialized single-GPU chunk";
@@ -4515,12 +4516,40 @@ bool Prefill::run_slot_batch(const std::vector<SlotSegment>& segments, const std
     }
 #endif
     int64_t total = 0;
-    bool images = false;
+    bool images = false, speculative = false;
+    int decode_rows = 0;
+    std::vector<int> verify_first;
+    if (verifier) {
+        if (!verifier->v3_requests_ || verifier->device_ != impl_->device || !verifier->last_stage() ||
+            verifier->lb_ != 0 || verifier->prefilled_count_ || verifier->batch_commit_pending_) {
+            err = "prefill: packed verification needs an idle single-device V3 verifier";
+            return false;
+        }
+        verify_first.reserve(segments.size());
+    }
     for (const SlotSegment& seg : segments) {
         if (!seg.session || seg.n <= 0 || seg.n > (int64_t) tokens.size() - total ||
             seg.pos0 < 0 || seg.pos0 > seg.session->max_cells - seg.n) {
             err = "prefill: invalid slot batch row range";
             return false;
+        }
+        if (seg.verify_slot >= 0) {
+            if (!verifier || seg.verify_slot >= verifier->n_slots() || verifier->slots_[seg.verify_slot] != seg.session ||
+                seg.n > std::min(verifier->max_t_, strata::kernels::kVerifyMaxT) - decode_rows ||
+                std::find(verifier->last_rows_, verifier->last_rows_ + decode_rows, seg.verify_slot) !=
+                    verifier->last_rows_ + decode_rows) {
+                err = "prefill: invalid packed verification slot or row count";
+                return false;
+            }
+            verify_first.push_back(seg.n > 1 ? decode_rows : -1);
+            speculative |= seg.n > 1;
+            for (int t = 0; t < seg.n; ++t, ++decode_rows) {
+                verifier->last_rows_[decode_rows] = seg.verify_slot;
+                verifier->last_pos_b_[decode_rows] = seg.pos0 + t;
+                verifier->last_tokens_[decode_rows] = (int32_t) tokens[total + t];
+            }
+        } else if (verifier) {
+            verify_first.push_back(-1);
         }
         total += seg.n;
         images |= seg.embeddings != nullptr;
@@ -4536,8 +4565,14 @@ bool Prefill::run_slot_batch(const std::vector<SlotSegment>& segments, const std
         }
     }
     const decltype(on_taps) no_taps;
-    const SlotChunk slot{*segments.front().session, total, block_input, no_taps, images ? rows.data() : nullptr, &segments};
-    return run_impl(tokens.data(), total, 0, err, &slot);
+    const SlotChunk slot{*segments.front().session, total, block_input, no_taps, images ? rows.data() : nullptr, &segments,
+                         speculative ? verifier : nullptr, speculative ? &verify_first : nullptr};
+    if (!run_impl(tokens.data(), total, 0, err, &slot)) return false;
+    if (speculative) {
+        verifier->prefilled_count_ = decode_rows;
+        verifier->last_t_ = 0;   // sample_prefilled_rows must complete before the verdict
+    }
+    return true;
 }
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot) {
@@ -4552,6 +4587,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = slot ? slot->session : *m.ss;
     const auto* packed = slot ? slot->segments : nullptr;
+    auto* ver = slot ? slot->verifier : nullptr;
+    auto spec_first = [&](size_t lane) { return ver ? (*slot->verify_first)[lane] : -1; };
+    auto save_device = [&](void* dst, const void* src, size_t bytes) {
+        const auto e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, m.cs);
+        if (e != cudaSuccess) err = std::string("prefill: storing speculative state: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    };
     // A null table in a packed lane means text, not the main session's last image table.
     const auto* previous_rope = packed ? strata::kernels::mrope_table() : nullptr;
     const strata::kernels::MropeTableScope restore_rope(previous_rope);
@@ -5563,8 +5605,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (s0 + r == lane_end) lane_end += lanes[++lane].n;
                             const int64_t count = std::min(nb - r, lane_end - (s0 + r));
                             float* hist = packed ? lanes[lane].session->ple_hist : ple.hist;
-                            strata::kernels::native_ple_postops_batch(key + r * HD, m.R + (s0 + r) * D, val + r * N,
-                                                                      hist, pw, qn, gated, gate, (int) count, m.cs);
+                            const int first = spec_first(lane);
+                            if (first >= 0) {
+                                const int row = first + (int) (s0 + r - (lane_end - lanes[lane].n));
+                                strata::kernels::native_ple_postops_batch_snap(key + r * HD, m.R + (s0 + r) * D, val + r * N,
+                                    hist, pw, qn, gated, gate, (int) count, ver->prefilled_hist(row), m.cs);
+                            } else {
+                                strata::kernels::native_ple_postops_batch(key + r * HD, m.R + (s0 + r) * D, val + r * N,
+                                                                          hist, pw, qn, gated, gate, (int) count, m.cs);
+                            }
                             r += count;
                         }
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
@@ -5590,6 +5639,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                    ple.scratch, m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                     strata::kernels::ple_history_advance(hist, m.ple_norm, m.cs);
+                    const int first = spec_first(lane);
+                    if (first >= 0 && !save_device(ver->prefilled_hist(first + (int) (t - (lane_end - lanes[lane].n))),
+                            hist, sizeof(float) * strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM)) return false;
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -5828,6 +5880,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const float* qkv = m.qkv + first * g.ssm_conv_channels;
                         const float *gate = m.gate + first * HV, *beta = m.beta + first * HV, *z = m.z + first * ZV;
                         uint16_t* y_h = m.y_h + first * (ld_y ? ld_y : ZV);
+                        const int vr = spec_first(j);
+                        if (vr >= 0) {
+                            // Both prefill kernels update the live state. The verifier's kernels instead read it
+                            // without mutation and save only the narrow replay inputs (not a state matrix per row).
+                            const size_t at = gi * (size_t) ver->max_t_ + vr;
+                            const int channels = (int) g.ssm_conv_channels, nrow = (int) lane.n;
+                            float* h = ver->h_L_ + at * channels;
+                            if (!save_device(ver->qkv_L_ + at * channels, qkv, lane.n * channels * sizeof(float)) ||
+                                !save_device(ver->gate_L_ + at * HV, gate, lane.n * HV * sizeof(float)) ||
+                                !save_device(ver->beta_L_ + at * HV, beta, lane.n * HV * sizeof(float))) return false;
+                            strata::kernels::gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, h, channels,
+                                                              (int) (2 * g.ssm_k_heads), EPS, nrow, m.cs);
+                            strata::kernels::gdn_step_norm_multi(state, h, channels, gate, beta, z, (const float*) wnm->data,
+                                                                 EPS, m.y, (int) g.ssm_k_heads, (int) HV, nrow, nullptr, m.cs);
+                            if (!ld_y) {
+                                to_f16(m.y, y_h, lane.n * ZV, m.cs);
+                            } else {
+                                // h lives in the verifier's replay arena, leaving hbuf free for the unpadded FP16 rows.
+                                auto* tmp = reinterpret_cast<uint16_t*>(m.hbuf);
+                                to_f16(m.y, tmp, lane.n * ZV, m.cs);
+                                const auto e = cudaMemcpy2DAsync(y_h, ld_y * sizeof(*tmp), tmp, ZV * sizeof(*tmp),
+                                    ZV * sizeof(*tmp), lane.n, cudaMemcpyDeviceToDevice, m.cs);
+                                if (e != cudaSuccess) { err = std::string("prefill: padding speculative GDN rows: ") + cudaGetErrorString(e); return false; }
+                            }
+                            first += lane.n;
+                            continue;
+                        }
                         bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
                         if (!kva_state_only)
@@ -6004,6 +6083,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
                         try {
                             static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
+                            const int vr = spec_first(j);
+                            if (vr >= 0) {
+                                // Keep the entry state and the F16-rounded raw keys (exactly the format of idx_tail).
+                                // Completed blocks are append-only; rollback needs neither a key replay nor a snapshot per row.
+                                if (!save_device(ver->prefilled_tail(vr, qi), st.idx_tail,
+                                                 (s.idx_block - 1) * g.idx_key_dim * sizeof(float)) ||
+                                    !save_device(ver->prefilled_block_pos(vr, qi), st.idx_block_pos, sizeof(int32_t))) return false;
+                                round_f16(idx_raw, ver->prefilled_keys(vr, qi), (rows - 1) * g.idx_key_dim, m.cs);
+                            }
                             if (!per_token) {
                                 strata::kernels::native_qsa_indexer_append_batch(idx_raw, rows, pos, 0, (const float*) wikn->data,
                                                                                  EPS, ib, s, st.max_cells,
@@ -8947,6 +9035,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t end = 0;
         for (const SlotSegment& seg : *packed) {
             end += seg.n;
+            if (seg.verify_slot >= 0 && seg.n > 1) continue;   // advanced from accepted tokens after sampling
             auto& pv = seg.session->ple_prev;
             pv[0] = seg.n == 1 ? pv[1] : (int32_t) tokens[end - 2];
             pv[1] = (int32_t) tokens[end - 1];
