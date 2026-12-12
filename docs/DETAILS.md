@@ -1025,14 +1025,19 @@ until you close the preview. It can still use your CPU, and it is code the model
 while an answer is being written or an image is made.
 
 **Monitor** shows the total decode rate, the mean per decoding stream and the combined rate of readers processing new prompt
-tokens. Move across a chart or focus the charts and use the arrow keys to compare the same instant. The first-token times
+tokens. Choose **Live**, **Average** or **Peak**. The average and peak use samples from the left edge of the graph
+up to the selected time. The per-stream average skips samples with no decoding streams. The totals below the graphs
+cover the whole run. **Prefill saved** counts input tokens reused from cache.
+Move across a chart or focus the charts and use the arrow keys to compare the same instant. The first-token times
 (TTFT) include queueing. P50 and P95 use the recorded first tokens among the last 500 finished requests.
-Choose a live request ID or a recent request's time to see its phases, including pauses and resumes.
+Choose a live request ID or a recent request's time to see its phases and context use. **Hardware charts** expands
+the readings under the GPU name. A request's prefill rate includes time waiting for other requests and restoring cache.
 See [batching](BATCHING.md#let-the-batch-grow-with-the-requests-experimental) for the KV pool and draft counters.
 
-**Language.** About > Settings lists the page's languages: English (the default), German, Spanish, Japanese, Korean, Portuguese,
-Russian and Chinese. The Chat view, its settings and the header are translated; Monitor, Images and About are still English. A
-language is a file `serve/web/locales/<lang>.json`; the English text lives in the code next to its key, and
+**Language.** About > Settings lists the page's languages: English (the default), German, French, Spanish, Japanese, Korean,
+Portuguese, Russian, Chinese and Hebrew. The Chat and Monitor views, chat settings and the header are translated.
+Images and About use English. A language is a file `serve/web/locales/<lang>.json`.
+The English text lives in the code next to its key, and
 `python terminal/tools/web_i18n.py` checks every file for the same keys and placeholders (`--write` rewrites `en.json`). `/?lang=de` shows a
 language for one visit.
 

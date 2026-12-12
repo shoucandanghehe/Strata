@@ -17,7 +17,7 @@ class FinishBadges(unittest.TestCase):
         src = APP.read_text(encoding="utf-8")
         table = src[src.index("const badge = {stop:"):]
         table = table[:table.index("};")]
-        self.assertRegex(table, r'timeout: \["st-badge--queued", "Timeout"\]')
+        self.assertIn('timeout: ["st-badge--queued", tr("monitor.timeout", "Timeout")]', table)
 
     def test_every_finish_the_server_stores_has_a_badge(self):
         src = APP.read_text(encoding="utf-8")

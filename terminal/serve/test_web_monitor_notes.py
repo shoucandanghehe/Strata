@@ -1,6 +1,5 @@
-"""#5457: the web Monitor's GPU temp, Power and PCIe cards say why they have no reading (the server's gpu_note, as the
-card's line "not available" and its tooltip) also when the GPU has a name - a Mac always has one - and About shows the
-reason beside the name. serve/web/app.js is run in node with stand-ins for the page's helpers (no browser)."""
+"""#5457: explain unavailable GPU readings even on a named GPU, both in Hardware and About.
+Run the page's own JavaScript in node with stand-ins for the page's helpers."""
 from __future__ import annotations
 
 import json
@@ -25,19 +24,14 @@ def function_source(text: str, name: str) -> str:
     return text[start:text.index("\n}\n", start) + 3]
 
 
-def gpu_cards_block(text: str) -> str:
-    """renderMonitor's lines from the GPU load card to the PCIe card's sparkline."""
-    start = text.index("  const per = (f) =>")
-    return text[start:text.index('  spark("sp-pcie"', start)]
-
-
 STUBS = """
 const els = {};
-const $ = (id) => (els[id] ||= {id, textContent: "", innerHTML: "", title: ""});
+const $ = (id) => (els[id] ||= {id, textContent: "", innerHTML: "", title: "", style: {}, classList: {toggle() {}}});
+const tr = (k, s, vars) => s.replace(/{(\\w+)}/g, (_, name) => vars[name]);
+const icon = () => "";
 const esc = (s) => String(s);
 const fmt = (n, d = 0) => (n == null ? "–" : Number(n).toFixed(d));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));
-const spark = () => {};
 """
 
 
@@ -45,11 +39,13 @@ const spark = () => {};
 class GpuNote(unittest.TestCase):
     def cards(self, hw, st, eng=None):
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        script = (STUBS + function_source(app, "setMetric") +
-                  f"function run(hw, st, eng, h) {{\n{gpu_cards_block(app)}\n}}\n"
-                  f"run({json.dumps(hw)}, {json.dumps(st)}, {json.dumps(eng or {})}, {{}});\n"
-                  "console.log(JSON.stringify(Object.fromEntries(['temp', 'power', 'pcie', 'gpu'].map(k => "
-                  "[k, [$('mv-' + k).innerHTML, $('ms-' + k).textContent, $('ms-' + k).title]]))));")
+        hardware = (WEB / "hardware.js").read_text(encoding="utf-8")
+        metrics = {"hardware": hw, "hardware_static": st, "engine": eng or {}}
+        script = (STUBS + function_source(app, "pcieLink") + hardware +
+                  f"StrataHardware.render({json.dumps(metrics)});\n"
+                  "const cards = Object.fromEntries(['temp', 'power', 'pcie', 'gpu'].map(k => "
+                  "[k, [$('mv-' + k).innerHTML, $('ms-' + k).textContent, $('ms-' + k).title]]));"
+                  "console.log(JSON.stringify({...cards, name: $('hw-name').textContent}));")
         return run_node(script)
 
     MAC_HW = {"gpu_util": 95, "gpu_mem_used": 88_000_000_000, "gpu_mem_total": 131_000_000_000, "gpu_temp": None,
@@ -63,7 +59,7 @@ class GpuNote(unittest.TestCase):
             self.assertEqual(value, "–", key)
             self.assertEqual(line, "not available", key)
             self.assertEqual(tip, MAC_NOTE, key)
-        self.assertEqual(cards["gpu"][1], "Apple M5 Max", "the load card keeps the GPU's name")
+        self.assertEqual(cards["name"], "Apple M5 Max")
         self.assertEqual(cards["gpu"][2], "", "and no reason: it has a reading")
 
     def test_a_card_with_a_reading_or_no_note_says_nothing_more(self):

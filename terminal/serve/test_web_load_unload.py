@@ -26,7 +26,8 @@ class WebLoadUnloadMarkup(unittest.TestCase):
 
     def test_header_button_and_monitor_badge(self):
         self.assertIn('id="unload-btn"', self.html)
-        self.assertIn('data-s="unloaded"', self.html)
+        self.assertIn('id="model-dot"', self.html)
+        self.assertIn('$("model-dot").dataset.state = live.state', self.js)
         self.assertLess(self.html.index('id="unload-btn"'), self.html.index('id="theme-btn"'))   # in the header row
 
     def test_button_posts_load_and_unload(self):

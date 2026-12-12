@@ -783,9 +783,55 @@ htest("ime: the key that commits or cancels a conversion does not send, end a re
   await page.close();
 });
 
+test("monitor: live, mean and peak share a sample window and cursor", async ({ browser, mock }) => {
+  mock.state.metrics = {
+    live: { state: "idle", activity: [], decode_tok_s: 0, prefill_tok_s: 0 },
+    history: { sample_s: [100, 110, 111, 112], active_requests: [1, 2, 1, 3], decode_tok_s: [0, 24, 0, 60],
+      stream_tok_s: [null, 12, 0, 20], prefill_tok_s: [100, 0, 0, 0],
+      ttft_p50_s: [null, 1, 2, 3], ttft_p95_s: [null, 2, 4, 6], ttft_count: [0, 5, 6, 7] },
+  };
+  const page = await openPage(browser, mock, { hash: "#monitor" });
+  const mode = () => page.$eval('#trend-mode [aria-pressed="true"]', e => e.dataset.mode);
+  const readings = () => page.$$eval("#trends strong", nodes => nodes.map(e => e.innerText));
+  const text = selector => page.$eval(selector, e => e.innerText);
+  try {
+    assert.equal(await mode(), "live");
+    assert.equal(await text("#trend-decode_tok_s"), "0.0");
+    assert.equal(await text("#trend-stream_tok_s"), "–");
+    await page.click('#trend-mode [data-mode="mean"]');
+    assert.equal(await mode(), "mean");
+    // Include a stalled stream (0), exclude the interval without a stream (null).
+    assert.deepEqual(await readings(), ["21.0", "10.7", "25.0", "1.8", "2.00", "4.00"]);
+    assert.match(await text("#trends .trend:nth-child(2)"), /3\/4/);
+    await page.focus("#trends");
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("ArrowLeft");
+    assert.deepEqual(await readings(), ["8.0", "6.0", "33.3", "1.3", "1.50", "3.00"]);
+    assert.match(await text("#trend-time"), /Samples: 3/);
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("ArrowLeft");
+    assert.deepEqual(await readings(), ["0.0", "–", "100.0", "1.0", "–", "–"]);
+    await page.keyboard.press("Escape");
+    await page.click('#trend-mode [data-mode="peak"]');
+    assert.equal(await mode(), "peak");
+    assert.deepEqual(await readings(), ["60.0", "20.0", "100", "3", "3.00", "6.00"]);
+    await page.hover("#trends svg");
+    assert.deepEqual(await readings(), ["24.0", "12.0", "100", "2", "1.00", "2.00"]);
+    await page.click('#trend-mode [data-mode="live"]');
+    assert.equal(await text("#trend-decode_tok_s"), "0.0");
+    await page.select("#lang", "zh");
+    await page.waitForFunction(() => StrataI18n.lang === "zh");
+    assert.match(await text("#trends .trend"), /总解码/);
+    assert.deepEqual(page.errors, []);
+  } finally {
+    delete mock.state.metrics;
+    await page.close();
+  }
+});
+
 test("monitor: follow a request through preemption while a newer prompt is reading", async ({ browser, mock }) => {
   const timeline = [{ state: "queued", at_s: 0 }, { state: "reading", at_s: 1 }, { state: "decoding", at_s: 3 }];
-  const a = { id: "alpha", state: "decoding", prompt_tokens: 400, reused: 300, generated: 35, tok_s: 35,
+  const a = { id: "alpha", state: "decoding", prompt_tokens: 400, position: 400, reused: 300, generated: 35, tok_s: 35,
     ttft_s: 3, elapsed_s: 4, timeline };
   const b = { id: "beta", state: "reading", prompt_tokens: 800, reused: 100, position: 150, prefill_tok_s: 500,
     elapsed_s: 2, timeline: timeline.slice(0, 2) };
@@ -793,7 +839,7 @@ test("monitor: follow a request through preemption while a newer prompt is readi
     kv_pool: { cells: 800, shared: 200, private: 350, free: 150 },
     decode_windows: { windows: 10, request_steps: 20, rows: 30, last_requests: 1, last_rows: 4,
       df2_steps: 4, df2_offered: 8, df2_accepted: 6 } };
-  mock.state.metrics = { live, history: { sample_s: [100, 101], active_requests: [1, 2], decode_tok_s: [20, 35],
+  mock.state.metrics = { live, history: { sample_s: [100, 101], gpu_util: [25, 80], active_requests: [1, 2], decode_tok_s: [20, 35],
     prefill_tok_s: [0, 500], stream_tok_s: [20, 35], ttft_p50_s: [1, 2], ttft_p95_s: [3, 4], ttft_count: [7, 8] } };
   const page = await openPage(browser, mock, { hash: "#monitor" });
   const text = selector => page.$eval(selector, e => e.innerText);
@@ -816,6 +862,20 @@ test("monitor: follow a request through preemption while a newer prompt is readi
     assert.match(await text("#request-phases"), /Parked 2\.00 s/);
     assert.equal(await text("#ctx-leg-cached"), "300");
     assert.equal(await text("#ctx-leg-answer"), "35");
+    live.activity = [b];
+    mock.state.metrics.requests = [{ id: "alpha", time: 94, finish: "stop", prompt_tokens: 400, reused: 300,
+      output_tokens: 60, elapsed_s: 9, ttft_s: 3, timeline }];
+    await page.waitForFunction(() => document.querySelector("#ctx-leg-answer").innerText === "60");
+    assert.equal(await text("#ctx-leg-read"), "100");
+    await page.click("#request-close");
+    assert.equal(await page.$eval("#request-detail", el => el.hidden), true);
+    await page.click("#req-body td:nth-child(3)");
+    assert.equal(await text("#ctx-leg-cached"), "300");
+    assert.equal(await text("#ctx-leg-answer"), "60");
+    assert.equal(await page.$eval("#hw-trends", el => el.open), false);
+    await page.click("#hw-toggle");
+    await page.waitForSelector("#hw-charts svg");
+    assert.equal(await text("#model-file"), "IQ3_XXS");
     assert.deepEqual(page.errors, []);
   } finally {
     delete mock.state.metrics;
