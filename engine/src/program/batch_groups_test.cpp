@@ -76,9 +76,28 @@ int main() {
         plan.consumed(0, 128, 32);
         check(plan.reader(lanes) == 1 && plan.rows(lanes, 1, 512) == 512, "rotate bulk reads at full width");
         a.rd_on = false;
-        plan.window_ms = 10;
+        plan.verified(32, false);   // the last prompt row sampled the first token
         const auto competing = plan.rows(lanes, 1, 512);
-        check(competing > 0 && competing * 0.25 <= 10, "decode gets a turn within the measured slice budget");
+        check(competing == 128 && competing * 0.25 <= 32, "a useful slice fits a measured verifier window");
+        plan.consumed(1, competing, 32);
+        plan.verified(10, true);
+        check(plan.rows(lanes, 1, 512) == 0, "one fast decode turn has not repaid the previous slice");
+        plan.verified(10, true);
+        plan.verified(10, true);
+        check(plan.rows(lanes, 1, 512) == 0, "decode time accumulates across turns");
+        plan.verified(10, true);
+        check(plan.rows(lanes, 1, 512) == 64, "fast decode still leaves the bulk reader a useful slice");
+        b.add_cut(8);
+        check(plan.rows(lanes, 1, 512) == 8, "a nearby checkpoint still cuts a mixed slice");
+        plan.consumed(1, 8, 48);
+        b.rd_cuts.clear();
+        plan.verified(48, true);
+        check(plan.rows(lanes, 1, 512) == 128, "a short cut does not replace the measured bulk rate");
+        b.add_cut(100);
+        check(plan.rows(lanes, 1, 512) == 100, "a cut inside the time budget needs only one launch");
+        b.rd_cuts.clear();
+        plan.consumed(1, 128, 48);
+        plan.verified(10, true);
         a.active = false;
         check(plan.rows(lanes, 1, 512) == 512, "last reader recovers full chunk size");
         a.active = a.rd_on = true;
@@ -88,13 +107,44 @@ int main() {
         check(plan.finish_readers(lanes, 512) && plan.rows(lanes, 1, 512) == 127,
               "two short prompts finish together before the first verifier turn");
         a.rd_on = false;
-        check(!plan.finish_readers(lanes, 512) && plan.rows(lanes, 1, 512) < 127,
+        plan.verified(10, false);
+        check(!plan.finish_readers(lanes, 512) && plan.rows(lanes, 1, 512) == 64,
               "a running decoder keeps its turn while the other slot finishes its read");
         a.active = false;
         b.rd_at = b.rd.size() - 1;
         check(!plan.bulk(b), "a short text tail can join verifier rows");
         b.vision = std::make_unique<SlotVision>();
         check(plan.bulk(b) && plan.rows(lanes, 1, 512) == 1, "the last embedding row stays in prefill");
+        // Three readers compete with one decoder. A fixed per-slice cost used to pin
+        // subsequent calls to eight rows until that decoder finished.
+        ContinuousBatch mixed;
+        mixed.chunk_text = true;
+        mixed.short_read = 64;
+        std::vector<BSlot> requests(4);
+        requests[0].active = true;
+        for (size_t i = 1; i < requests.size(); ++i) {
+            auto& r = requests[i];
+            r.active = r.rd_on = true;
+            r.rd.resize(513);
+            r.rd_at = 1;
+        }
+        int slices = 0;
+        bool fair = true;
+        for (int turn = 0; turn < 160; ++turn) {
+            const auto lane = mixed.reader(requests);
+            if (lane == requests.size()) break;
+            const auto count = mixed.rows(requests, lane, 512);
+            if (count) {
+                fair &= lane == 1 + (size_t) slices % 3 && count >= 64 && count <= requests[lane].body_rows();
+                requests[lane].rd_at += count;
+                requests[lane].p += count;
+                mixed.consumed(lane, count, 48 + count * 0.3);
+                ++slices;
+            }
+            mixed.verified(10, true);
+        }
+        check(fair && mixed.reader(requests) == requests.size() && slices == 21,
+              "a sustained fast decoder and three readers progress in bounded rotating slices");
         check(backed_extent(77 + 64, 4096, 1048576) == 4096 &&
               backed_extent(4090 + 64, 4096, 1048576) == 8192 &&
               backed_extent(9999 + 64, 4096, 10000) == 10000,

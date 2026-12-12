@@ -20287,7 +20287,7 @@ int main(int argc, char** argv) {
             }
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
-            if (v2) schedule.window_ms = msd(w0, w3);
+            if (v2) schedule.verified(msd(w0, w3), S > prompt_rows);
             pc.window(S, A);
             if (!batch_on() && bt_windows > 0) {
                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());

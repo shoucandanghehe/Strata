@@ -280,8 +280,11 @@ An output limit caps generation. KV and index backing grow as the request reache
 When the engine runs out of space before the first token, retry the request after the delay in `Retry-After`.
 When it runs out after returning tokens, Chat Completions reports `length` and `truncated: true`.
 
-Long prompts alternate chunks. While another request is generating, the engine sizes each slice from the
-last measured prefill and verification times. Compatible requests can wait for a common prefix that is
+Long prompts take turns. While another request is generating, the engine uses the last bulk read and
+verification times to size each slice. It keeps at least the short-read threshold or eight rows, whichever
+is larger, up to the next checkpoint, prompt end or chunk limit. If a slice takes longer than one decode
+step, the decoder gets extra turns to balance the time. A lone reader can use the full chunk immediately.
+Compatible requests can wait for a common prefix that is
 still being read. They resume only after the matching model state is saved. A cancelled reader releases
 its followers. Requests with different speed projection settings take separate turns.
 

@@ -150,8 +150,8 @@ inline int64_t backed_extent(int64_t end, int64_t chunk, int64_t context) {
     return std::min(context, ((end + chunk - 1) / chunk) * chunk);
 }
 
-// Competing decodes get a verifier turn between slices. The last measured unit
-// cost follows context growth; an idle GPU always takes the full prefill chunk.
+// Bulk prefill pays a fixed launch cost. Give the verifier time between useful
+// slices instead of shrinking them to a verifier window when decode is fast.
 class ContinuousBatch {
 public:
     // Reserve one base row per ready request before offering space to the
@@ -187,22 +187,30 @@ public:
         if (!chunk_text || finish_readers(lanes, chunk) || std::none_of(lanes.begin(), lanes.end(), [&](const auto& r) {
                 return r.active && !bulk(r);
             })) return available;
-        int64_t slice = kernels::kVerifyNarrowT;
+        // Zero yields another verifier turn, keeping the same reader next in line.
+        if (decode_due_ms > 0) return 0;
+        int64_t slice = bulk_floor();
         if (ms_per_row > 0.0)
-            while (slice * 2 <= chunk && slice * 2 * ms_per_row <= window_ms) slice *= 2;
+            while (slice <= chunk / 2 && slice * 2 * ms_per_row <= window_ms) slice *= 2;
         return std::min(slice, available);
     }
     void consumed(size_t lane, int64_t rows, double ms) {
         cursor = lane + 1;
-        ms_per_row = ms / rows;
+        decode_due_ms = ms;
+        // A checkpoint cut or a last partial slice is not a throughput sample.
+        if (rows >= bulk_floor()) ms_per_row = ms / rows;
+    }
+    void verified(double ms, bool decoded) {
+        window_ms = ms;
+        decode_due_ms = decoded ? std::max(0.0, decode_due_ms - ms) : 0.0;
     }
 
     bool chunk_text = false;
     int64_t short_read = 0;
-    double window_ms = 0;
 private:
+    int64_t bulk_floor() const { return std::max<int64_t>(kernels::kVerifyNarrowT, short_read); }
     size_t cursor = 0;
-    double ms_per_row = 0;
+    double ms_per_row = 0, window_ms = 0, decode_due_ms = 0;
 };
 
 } // namespace strata::program
