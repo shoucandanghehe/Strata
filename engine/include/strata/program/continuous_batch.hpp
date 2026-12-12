@@ -194,6 +194,60 @@ public:
             while (slice <= chunk / 2 && slice * 2 * ms_per_row <= window_ms) slice *= 2;
         return std::min(slice, available);
     }
+    struct Slice {
+        size_t lane;
+        int64_t rows;
+    };
+    struct Pack {
+        std::vector<Slice> reads;
+        std::vector<size_t> decode;
+        int64_t prompt_rows = 0;
+    };
+
+    // Share one chunk among independent readers. A generating request contributes
+    // its committed input only: speculative rows need the verifier's rollback state.
+    Pack pack(const std::vector<BSlot>& lanes, int64_t chunk, int heads) const {
+        Pack plan;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const size_t b = (cursor + i) % lanes.size();
+            const auto& s = lanes[b];
+            if (!s.active) continue;
+            // First let the verifier retire cancellations and sample ready tails.
+            if (s.stop || (s.rd_on && !s.body_rows())) return {};
+            if (s.rd_on) plan.reads.push_back({b, 0});
+            else plan.decode.push_back(b);
+        }
+        if (plan.reads.empty() || plan.reads.size() + plan.decode.size() < 2 ||
+            (int) plan.decode.size() > heads) return {};
+        int64_t budget = chunk - (int64_t) plan.decode.size();
+        if (budget < (int64_t) plan.reads.size()) return {};
+        if (!plan.decode.empty()) {
+            if (decode_due_ms > 0) return {};
+            // One launch, one latency budget, regardless of how many readers
+            // are present. Round to useful tiles; the next pass uses its actual cost.
+            const int64_t tile = bulk_floor();
+            int64_t slice = tile * (int64_t) plan.reads.size();
+            if (ms_per_row > 0) {
+                const double rows = std::min<double>(budget, pack_ms / ms_per_row);
+                slice = std::max<int64_t>(tile, (int64_t) rows / tile * tile);
+            }
+            budget = std::min(budget, std::max<int64_t>(slice, plan.reads.size()));
+        }
+        // Redistribute the shares returned by short segments and checkpoint cuts.
+        size_t open = plan.reads.size();
+        while (open && plan.prompt_rows < budget) {
+            const int64_t share = std::max<int64_t>(1, (budget - plan.prompt_rows) / (int64_t) open);
+            for (auto& part : plan.reads) {
+                const int64_t available = lanes[part.lane].body_rows() - part.rows;
+                if (available == 0) continue;
+                const int64_t n = std::min({share, available, budget - plan.prompt_rows});
+                part.rows += n;
+                plan.prompt_rows += n;
+                if (n == available) --open;
+            }
+        }
+        return plan;
+    }
     void consumed(size_t lane, int64_t rows, double ms) {
         cursor = lane + 1;
         decode_due_ms = ms;
@@ -207,6 +261,7 @@ public:
 
     bool chunk_text = false;
     int64_t short_read = 0;
+    int pack_ms = 200;
 private:
     int64_t bulk_floor() const { return std::max<int64_t>(kernels::kVerifyNarrowT, short_read); }
     size_t cursor = 0;

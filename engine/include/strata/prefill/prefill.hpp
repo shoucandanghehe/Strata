@@ -252,6 +252,7 @@ public:
     void clear_taps();
     /// Allocate the staging now (serve: so a request never fails on it): `cap_rows` rows of `layers` x `n_embd` floats.  False: the card has no room.
     bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
+    int64_t tap_capacity() const { return tap_cap_; }
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Read at most `chunk()` rows into a bound single-GPU slot with the same layout as the main session.
@@ -259,6 +260,20 @@ public:
     /// Embeddings, when present, are indexed by absolute cell.
     bool run_slot_chunk(core::SessionState& session, const std::vector<int64_t>& tokens, int64_t n, int64_t pos0,
                         bool block_input, const decltype(on_taps)& taps, const float* const* embeddings, std::string& err);
+
+    struct SlotSegment {
+        core::SessionState* session;
+        int64_t n, pos0;
+        decltype(on_taps) taps;
+        const float* const* embeddings = nullptr;  ///< indexed by absolute cell in this request
+        const int32_t* mrope = nullptr;             ///< this request's device position table
+    };
+    /// One packed single-GPU chunk. Segments must own distinct slots of the initialized layout; tokens are concatenated
+    /// in segment order. The batch fits tap_capacity(); callbacks receive their rows at absolute slot positions.
+    bool run_slot_batch(const std::vector<SlotSegment>& segments, const std::vector<int64_t>& tokens,
+                        bool block_input, std::string& err);
+    /// Device residuals [packed rows][hc][n_embd]; valid until the next run.
+    const float* slot_residuals() const;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
@@ -406,6 +421,7 @@ private:
         bool block_input;
         const decltype(on_taps)& taps;
         const float* const* embeddings;
+        const std::vector<SlotSegment>* segments = nullptr;
     };
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot = nullptr);
     bool drain_pipeline(std::string& err);

@@ -328,6 +328,13 @@ public:
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
+    /// V3, after single-device prefill: run just the head and each slot's sampler. Row t reads
+    /// residuals[offsets[t]] (hc*n_embd device floats) and belongs to slot rows[t]. No slot commit.
+    bool sample_prefilled_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos,
+                               const float* residuals, const int* offsets, int32_t* out, std::string& err);
+    /// Keep one completed prefill tap [tap][n_embd] at packed window row `row` (not a slot ID).
+    /// The device source may be reused as soon as this returns.
+    bool stage_prefilled_tap(int row, const float* tap, std::string& err);
     /// Single-device decode: use the solo graph with the slot's state, then commit its accepted prefix there.
     bool run_solo_slot(int slot, int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
@@ -780,6 +787,8 @@ private:
     bool capture_commit(std::string& err);
     bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+    /// A capture may return argmax only; a null bitplane_result requires logits for slot draws and logprobs.
+    bool run_head(int T, cudaStream_t cs, bool fuse_head_gr, bool* bitplane_result, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

@@ -361,6 +361,24 @@ in memory, two successive steps cover all 16. Their states stay in place between
 create many different graph shapes.
 Only requests with compatible speed projection settings run together.
 
+Three independent switches are available for testing:
+
+- `STRATA_V3_PACK=1` lets several prompts share one forward pass. Each generating request can join
+  with its next known input. The projections and expert work run together. Attention, recurrent state,
+  image positions, draft history and sampling stay with each request. The last prompt row goes to the
+  verifier. Regular decode turns between chunks keep their DFlash2 drafts. A loaded loop adapter uses
+  the existing scheduler.
+  `STRATA_V3_PACK_MS` sets a time target for a mixed pass (default 200 ms). The last measured read
+  rate sizes the next chunk. A checkpoint may shorten it. GPU load and the minimum tile can make a
+  pass take longer. When all requests are reading, the full chunk is available up to the draft staging limit.
+- `STRATA_V3_CACHE_TAIL=1` saves the state after the last prompt token as well as the turn boundary.
+  A follow-up that appends to that prompt can start at the new text. Edits can still use an earlier
+  checkpoint. This uses a slot in the existing checkpoint budget and needs `--prompt-cache` above one.
+- `STRATA_PF_ADAPTIVE_ROWS=1` adjusts the fused prompt kernel to each expert's actual row count on
+  sm_86 with Qwen4 IQ2_S, IQ3_XXS and IQ3_S expert pairs. Up to 64 rows, one pair of warps works on
+  each group of 16 rows while other warps unpack weights. Larger groups keep the full tile.
+  This switch also works on a single prompt.
+
 `/metrics` shows the row budget in `live.batch_rows`, the number of reusable request addresses in
 `live.resident_count`, and the work assigned to them in `live.slots`. The address count can stay high
 after the memory is released. `live.logical_requests` includes requests waiting to run.

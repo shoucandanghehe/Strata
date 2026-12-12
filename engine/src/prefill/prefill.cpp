@@ -59,6 +59,7 @@
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -4498,6 +4499,47 @@ bool Prefill::run_slot_chunk(core::SessionState& session, const std::vector<int6
     return run_impl(tokens.data(), n, pos0, err, &slot);
 }
 
+const float* Prefill::slot_residuals() const { return impl_->R; }
+
+bool Prefill::run_slot_batch(const std::vector<SlotSegment>& segments, const std::vector<int64_t>& tokens,
+                             bool block_input, std::string& err) {
+    if (segments.empty() || tokens.size() > (size_t) impl_->T || next_ || stage_lb_ != 0 ||
+        !impl_->g || (stage_le_ >= 0 && stage_le_ != impl_->g->n_layers)) {
+        err = "prefill: a slot batch must fit one initialized single-GPU chunk";
+        return false;
+    }
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded() && !loop_bypass_) {
+        err = "prefill: a slot batch does not support a loop adapter";
+        return false;
+    }
+#endif
+    int64_t total = 0;
+    bool images = false;
+    for (const SlotSegment& seg : segments) {
+        if (!seg.session || seg.n <= 0 || seg.n > (int64_t) tokens.size() - total ||
+            seg.pos0 < 0 || seg.pos0 > seg.session->max_cells - seg.n) {
+            err = "prefill: invalid slot batch row range";
+            return false;
+        }
+        total += seg.n;
+        images |= seg.embeddings != nullptr;
+    }
+    if (total != (int64_t) tokens.size()) { err = "prefill: slot batch token count mismatch"; return false; }
+    // The embedding gather addresses the packed chunk from zero. Only materialize this view for vision prompts.
+    std::vector<const float*> rows;
+    if (images) {
+        rows.reserve(tokens.size());
+        for (const SlotSegment& seg : segments) {
+            if (seg.embeddings) rows.insert(rows.end(), seg.embeddings + seg.pos0, seg.embeddings + seg.pos0 + seg.n);
+            else rows.insert(rows.end(), (size_t) seg.n, nullptr);
+        }
+    }
+    const decltype(on_taps) no_taps;
+    const SlotChunk slot{*segments.front().session, total, block_input, no_taps, images ? rows.data() : nullptr, &segments};
+    return run_impl(tokens.data(), total, 0, err, &slot);
+}
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const SlotChunk* slot) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
@@ -4509,6 +4551,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = slot ? slot->session : *m.ss;
+    const auto* packed = slot ? slot->segments : nullptr;
+    // A null table in a packed lane means text, not the main session's last image table.
+    const auto* previous_rope = packed ? strata::kernels::mrope_table() : nullptr;
+    const strata::kernels::MropeTableScope restore_rope(previous_rope);
+    if (previous_rope) strata::kernels::mrope_table_set(nullptr);
     auto ple = slot ? m.ss->ple : ss.ple;
     // The slot owns the history; the table, weights and scratch belong to this GPU.
     if (slot) ple.hist = ss.ple_hist;
@@ -4554,7 +4601,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const char* e = std::getenv("STRATA_KV_PREFETCH");
         return e ? std::atoi(e) != 0 : false;
     }();
-    const bool kv_prefetch = kv_prefetch_on;
+    // Packed lanes reuse the staging pool in compute-stream order, including each lane's host writeback.
+    const bool kv_prefetch = kv_prefetch_on && !packed;
     if (kv_prefetch) {
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
@@ -4634,11 +4682,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     const int64_t ple_n = slot && ple_on && ple.table->mode() == strata::kernels::PleIo::Mmap ? slot->available : n;
-    const bool prepared = slot && ple_on && (int64_t) m.ple_ahead_ids.size() >= n + 2 &&
+    const bool prepared = slot && !packed && ple_on && (int64_t) m.ple_ahead_ids.size() >= n + 2 &&
         m.ple_ahead_ids[0] == prev0[0] && m.ple_ahead_ids[1] == prev0[1] &&
         std::equal(tokens, tokens + n, m.ple_ahead_ids.begin() + 2);
     m.ple_ahead_ids.clear();
-    auto ple_gather = [&m, &ple, tokens, ple_n, prev0, C, slot](int64_t c0, int buf, std::string& e) -> bool {
+    auto ple_gather = [&m, &ple, tokens, ple_n, prev0, C, slot, packed](int64_t c0, int buf, std::string& e) -> bool {
         // The async reader and its mmap workers inherit the CUDA submitter's single core.
         // Restore the process CPU set before applying any explicit auxiliary placement.
         if (slot && ple_n > C) strata::platform::widen_to_home();
@@ -4646,7 +4694,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t T = std::min(C, ple_n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
+        size_t lane = 0;
+        int64_t boundary = 0;
         for (int64_t t = 0; t < T; ++t) {
+            if (packed && t == boundary) {
+                const auto& seg = (*packed)[lane++];
+                std::copy_n(seg.session->ple_prev, 2, pv);
+                boundary += seg.n;
+            }
             const int32_t tok = (int32_t) tokens[c0 + t];
             strata::kernels::ngram_rows(&tok, pv, 1, ple.consts,
                                         m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
@@ -4721,6 +4776,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fflush(stderr);
         }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const SlotSegment single{&ss, T, p0, {}, nullptr, nullptr};
+        const SlotSegment* lanes = packed ? packed->data() : &single;
+        const size_t lane_count = packed ? packed->size() : 1;
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -4740,10 +4798,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
-        const int64_t tap_t0 = (!slot || deliver_taps) && tap_dev_ != nullptr && !tap_local_.empty()
-                                   ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first - p0)) : T;
+        int64_t tap_t0 = (!slot || deliver_taps) && tap_dev_ != nullptr && !tap_local_.empty()
+                             ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first - p0)) : T;
+        // A packed launch fits the reserved staging area. Capture one contiguous suffix
+        // and let each interested lane consume its own rows at the original positions.
+        if (packed && !tap_local_.empty()) {
+            tap_t0 = 0;
+            for (const auto& seg : *packed) {
+                if (seg.taps) break;
+                tap_t0 += seg.n;
+            }
+        }
         const int64_t tap_rows = T - tap_t0;
         if (tap_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the chunk's tapped rows"; return false; }
+        const int64_t tap_stride = (int64_t) tap_local_.size() * N;
+        auto capture_taps = [&](const float* src, int streams, int layer) {
+            strata::kernels::df2_tap_rows(src + tap_t0 * streams * N, tap_dev_ + tap_slot[layer] * N,
+                                          tap_stride, N, streams, (int) tap_rows, m.cs);
+        };
 #else
         const int64_t tap_t0 = 0, tap_rows = 0;
 #endif
@@ -4933,9 +5005,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stats_.ms_ple += ms_since(tp);
             return true;
         };
-        for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+        if (!packed)
+            for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
-        for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
+        int64_t step_row = 0;
+        for (size_t j = 0; j < lane_count; ++j)
+            for (int64_t t = 0; t < lanes[j].n; ++t, ++step_row)
+                strata::kernels::qsa_step_fill(m.steps_host.data() + step_row * strata::kernels::kStepCount, lanes[j].pos0 + t, s);
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
             err = "prefill: the QSA step records' upload failed";
             return false;
@@ -5456,6 +5532,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 constexpr int64_t HD = strata::kernels::NG_HC_DIM;
                 const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                 const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+                size_t lane = 0;
+                int64_t lane_end = lanes[0].n;
                 for (int64_t s0 = 0; s0 < T; s0 += SB) {
                     const int64_t nb = std::min(SB, T - s0);
                     uint8_t* q = m.region;
@@ -5480,8 +5558,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
                     try {
-                        strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ple.hist, pw, qn, gated,
-                                                                  gate, (int) nb, m.cs);
+                        // Projections span all rows; the temporal convolution reads and advances just one history.
+                        for (int64_t r = 0; r < nb;) {
+                            if (s0 + r == lane_end) lane_end += lanes[++lane].n;
+                            const int64_t count = std::min(nb - r, lane_end - (s0 + r));
+                            float* hist = packed ? lanes[lane].session->ple_hist : ple.hist;
+                            strata::kernels::native_ple_postops_batch(key + r * HD, m.R + (s0 + r) * D, val + r * N,
+                                                                      hist, pw, qn, gated, gate, (int) count, m.cs);
+                            r += count;
+                        }
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
                 stats_.ms_ple += ms_since(tp);
@@ -5492,15 +5577,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
+                size_t lane = 0;
+                int64_t lane_end = lanes[0].n;
                 for (int64_t t = 0; t < T; ++t) {
+                    if (t == lane_end) lane_end += lanes[++lane].n;
+                    float* hist = packed ? lanes[lane].session->ple_hist : ple.hist;
                     strata::kernels::PleOut po;
                     po.normalized = m.ple_norm;
                     po.result = m.R + t * D;
                     try {
-                        strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ple.hist, ple.w, po,
+                        strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, hist, ple.w, po,
                                                    ple.scratch, m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                    strata::kernels::ple_history_advance(ple.hist, m.ple_norm, m.cs);
+                    strata::kernels::ple_history_advance(hist, m.ple_norm, m.cs);
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -5686,8 +5775,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                 if (half == 0 && block_taps && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
 #endif
-                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
-                                                  (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+                    capture_taps(m.mixed, 1, (int) l);
 #endif
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -5700,13 +5788,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdn, cs);
 #ifdef STRATA_WITH_LOOP
                     const int64_t gi = stp.gdn_slot;
-                    ss.flush_gdn_deferred_layer(gi, cs);
-                    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
 #else
-                    ss.flush_gdn_deferred_layer(gdn_index, cs);
-                    float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+                    const int64_t gi = gdn_index;
 #endif
-                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
@@ -5734,21 +5818,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    bool fused_gdn = false;
+                    int64_t first = 0;
+                    for (size_t j = 0; j < lane_count; ++j) {
+                        const auto& lane = lanes[j];
+                        auto& owner = *lane.session;
+                        owner.flush_gdn_deferred_layer(gi, cs);
+                        float* state = owner.gdn_state + (gi - owner.gdn_ord0) * gdn_floats;
+                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        const float* qkv = m.qkv + first * g.ssm_conv_channels;
+                        const float *gate = m.gate + first * HV, *beta = m.beta + first * HV, *z = m.z + first * ZV;
+                        uint16_t* y_h = m.y_h + first * (ld_y ? ld_y : ZV);
+                        bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
-                    // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
-                    if (!kva_state_only)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
+                        if (!kva_state_only)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, qkv, (const float*) wc->data, m.hbuf, state, gate, beta, z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, y_h, lane.n, m.cs, ld_y);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
-                    pt.mark(kPfGdnRec, cs);
-                    if (fused_gdn) {
-                    } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
-                        gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
-                    else
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
-                                       ld_y);
+                        if (!fused_gdn) gdn_conv(conv, qkv, (const float*) wc->data, m.hbuf, lane.n, EPS, m.cs);
+                        pt.mark(kPfGdnRec, cs);
+                        if (!fused_gdn) {
+                            if (kva_state_only && !kva_gdn_norm)
+                                gdn_recurrence_state_only(state, m.hbuf, gate, beta, m.y, lane.n, m.cs);
+                            else
+                                gdn_recurrence(state, m.hbuf, gate, beta, z, (const float*) wnm->data, EPS, m.y, y_h,
+                                               lane.n, m.cs, ld_y);
+                        }
+                        first += lane.n;
+                    }
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -5776,9 +5872,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= QSA =======================
 #ifdef STRATA_WITH_LOOP
                     const int64_t qi = stp.qsa_slot;
-                    const core::QsaState& st = ss.qsa_states[qi];
 #else
-                    const core::QsaState& st = ss.qsa_states[qsa_index];
+                    const int64_t qi = qsa_index;
 #endif
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -5805,112 +5900,362 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    pt.mark(kPfQsaPrep, cs);
-                    if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
-                        rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
-                    }
-                    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
-                    if (staged) {
-                        pt.mark(kPfKvStage, cs);
-                        if (kv_pending == qsa_index) {
-                            if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
-                                err = "prefill: waiting for KV prefetch";
+                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    int64_t row_end = 0;
+                    for (size_t j = 0; j < lane_count; ++j) {
+                        const auto& lane = lanes[j];
+                        const int64_t row = row_end, rows = lane.n, pos = lane.pos0;
+                        row_end += rows;
+                        const auto& st = lane.session->qsa_states[qi];
+                        const strata::kernels::MropeTableScope rope_scope(lane.mrope);
+                        float *keys = m.Kc + row * kKvW, *values = m.Vc + row * kKvW;
+                        float *q_full = m.Qf + row * kQFull, *idx_raw = m.idx_raw + row * kIdxK, *q_idx = m.q_idx + row * kIdxQW;
+                        const int32_t* steps = m.steps_dev + row * strata::kernels::kStepCount;
+                        const int32_t* steps_host = m.steps_host.data() + row * strata::kernels::kStepCount;
+                        uint16_t* attn_h = m.attn_h + row * (ld_a ? ld_a : ZV);
+                        pt.mark(kPfQsaPrep, cs);
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(keys, kKvW, kHeadDim, keys, kKvW, (const float*) wkn->data, rows, kNKv, kHeadDim, EPS, pos, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            rms_rows(keys, (const float*) wkn->data, rows * 2, 256, 256, EPS, m.cs);
+                            rope(keys, rows, kNKv, kHeadDim, kKvW, pos, strata::kernels::rope_scaling(), m.cs);
+                        }
+                        // KV streaming: this layer's cells [0, pos) come in from the host copy to the staging pool, and the
+                        // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+                        const bool staged = st.kv_mode == 1;
+                        if (staged) {
+                            pt.mark(kPfKvStage, cs);
+                            if (kv_pending == qsa_index) {
+                                if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
+                                    err = "prefill: waiting for KV prefetch";
+                                    return false;
+                                }
+                                kv_pending = -1;
+                            } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                core::qsa_kv_format(st),
+                                                                (pos + s.page_size - 1) / s.page_size, s, m.cs);
+                            pt.mark(kPfQsa, cs);
+                            pf_step("reading the prompt (batched, step sync): the K/V staged from RAM at layer", l);
+                        }
+                        // #579 #613 (HIP, opt-in A/B, STRATA_KV_HOST_DMA=1): the append writes the staging pool and the
+                        // resident slots only, and one DMA copies the chunk's blocks from the staging pool to the host copy
+                        // - no kernel writes host memory over PCIe.  The bytes every reader sees are the same (the staged
+                        // first block is complete; past the chunk's last cell nothing is read until a later append writes
+                        // it).  CUDA: the default (core/kv_host_dma.hpp: the kernel's own stores to the host copy ran at
+                        // about 0.24 GB/s, 50 us a prompt token); STRATA_KV_HOST_DMA=0 gives the kernel's stores back.
+#if defined(STRATA_USE_HIP)
+                        static const bool kv_host_dma = [] { const char* e = std::getenv("STRATA_KV_HOST_DMA"); return e && e[0] == '1'; }();
+#else
+                        static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
+#endif
+                        const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+                        const auto routing = st.host.routing_only();
+                        const auto* host_w = host_by_dma ? (routing.gpu.directory ? &routing : nullptr) : &st.host;
+                        if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+                            // streamed: each half writes its part of the host copy and of the staging pool
+                            strata::kernels::fwht256_inplace_cuda(values, rows * 2, m.cs);
+                            const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
+                                                               hv = strata::kernels::kv_hybrid_v_half(st.host),
+                                                               sk = strata::kernels::kv_hybrid_k_half(m.stage),
+                                                               sv = strata::kernels::kv_hybrid_v_half(m.stage);
+                            const bool mirror = st.host.present();
+                            kv_append(keys, keys, rows, pos, st.page_table, s.page_size, nullptr, nullptr,
+                                      st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, mirror ? &hk : nullptr,
+                                      staged ? &sk : nullptr);
+                            strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, pos, rows, values, values, s, m.cs,
+                                                          mirror ? &hv : nullptr, staged ? &sv : nullptr);
+                        } else {
+                            if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
+                                strata::kernels::fwht256_inplace_cuda(keys, rows * 2, m.cs);
+                                strata::kernels::fwht256_inplace_cuda(values, rows * 2, m.cs);
+                            }
+                            if (st.kv_q4)
+                                strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, pos, rows, keys, values, s, m.cs,
+                                                              host_w, staged ? &m.stage : nullptr);
+                            else
+                                kv_append(keys, values, rows, pos, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                                          st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                                          host_w, staged ? &m.stage : nullptr);
+                            if (host_by_dma)
+                                strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    core::qsa_kv_format(st), pos / s.page_size,
+                                                                    (pos + rows + s.page_size - 1) / s.page_size, s, m.cs);
+                        }
+                        if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(q_full, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, rows, kNHead, kHeadDim, EPS, pos, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            split_q(q_full, m.q, rows, m.cs);
+                            rms_rows(m.q, (const float*) wqn->data, rows * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
+                            rope(m.q, rows, kNHead, kHeadDim, kQW, pos, strata::kernels::rope_scaling(), m.cs);
+                        }
+                        if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, rows * kNHead, m.cs);
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(q_idx, kIdxQW, kIdxK, q_idx, kIdxQW, (const float*) wiqn->data, rows, kIdxQHeads, kIdxK, EPS, pos, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            rms_rows(q_idx, (const float*) wiqn->data, rows * 4, 128, 128, EPS, m.cs);
+                            rope(q_idx, rows, kIdxQHeads, kIdxK, kIdxQW, pos, strata::kernels::rope_scaling(), m.cs);
+                        }
+                        // the indexer appends, token by token; then scores + selection for many queries at once:
+                        // a query reads completed blocks (final once completed) and `dead` for its own tail block
+                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        pt.mark(kPfQsaIdx, cs);
+                        // C-2: the chunk's appends in three launches instead of one per token (the same end state:
+                        // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
+                        try {
+                            static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
+                            if (!per_token) {
+                                strata::kernels::native_qsa_indexer_append_batch(idx_raw, rows, pos, 0, (const float*) wikn->data,
+                                                                                 EPS, ib, s, st.max_cells,
+                                                                                 strata::kernels::rope_scaling(), m.cs);
+                            }
+                            for (int64_t t = 0; per_token && t < rows; ++t) {
+                                const int32_t* step_t = steps + t * strata::kernels::kStepCount;
+                                strata::kernels::native_qsa_indexer_append(idx_raw + t * 128, step_t + strata::kernels::kStepPos, 0,
+                                                                           (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                                           strata::kernels::rope_scaling(), m.cs);
+                            }
+                        } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                        // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
+                        // reads them (query side, selection, attention, output projection, the MoE half) has a
+                        // consumer left, so the layer ends here.
+                        if (kva_state_only) continue;
+                        pt.mark(kPfQsaSel, cs);
+                        int64_t score_stride = m.max_blocks, score_batch = m.sel_batch;
+                        bool identity = false;
+#if !defined(STRATA_GPU_METAL)
+                        // STRATA_SELECT_TWO_PASS=1 (qsa_two_pass.hpp): the tensor-core scorer's calls whose last query has
+                        // STRATA_SELECT_TWO_PASS_MIN blocks or more score every block in single-pass TF32 and again in 3xTF32
+                        // only where the error bound reaches the cut-off; qsa_block_topk below returns the same cells.  Its
+                        // scratch is m.attn, which the attention below writes and nothing reads before; the key norms are
+                        // this layer's and chunk's (the indexer appends above are complete)
+                        static const bool tp_on = strata::kernels::qsa_two_pass_on();
+                        static const bool tp_check = tp_on && strata::kernels::qsa_two_pass_check_on();
+                        static const int64_t tp_min = strata::kernels::qsa_two_pass_min_blocks();
+                        const uint64_t tp_bytes = (uint64_t) m.T * ZV * sizeof(float);
+                        const int64_t tp_nbid = rows > 0 ? (int64_t) steps_host[(size_t) ((rows - 1) * strata::kernels::kStepCount +
+                                                                                        strata::kernels::kStepNBid)] : 0;
+                        const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
+                                           strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
+                                                                              m.attn, tp_bytes, m.cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                        // The final step bounds every query, including its incomplete block. Pack more rows into
+                        // the same scratch when the live prefix is much shorter than the configured context.
+                        static const bool pack_scores = [] {
+                            const char* v = std::getenv("STRATA_PF_PACK_SCORES");
+                            return v && v[0] == '1';
+                        }();
+                        if (pack_scores && !tp_on) {
+                            score_stride = std::min(m.max_blocks, (tp_nbid + 32) & ~int64_t(31));
+                            score_batch = std::min(rows, m.sel_batch * m.max_blocks / score_stride);
+                            const auto* last = steps_host + (rows - 1) * strata::kernels::kStepCount;
+                            identity = last[strata::kernels::kStepNKv] <= last[strata::kernels::kStepWidth];
+                        }
+#endif
+#endif
+                        for (int64_t t0 = 0; t0 < rows; t0 += score_batch) {
+                            const int64_t nb = std::min(score_batch, rows - t0);
+                            const int32_t* steps0 = steps + t0 * strata::kernels::kStepCount;
+                            // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
+                            const int64_t active = (int64_t) steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
+                                                                                    strata::kernels::kStepNBid)] + 1;
+                            // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
+                            // STRATA_SELECT_OLD=1: the warp kernel
+                            static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                            bool tp_call = false;
+#if !defined(STRATA_GPU_METAL)
+                            tp_call = tp_ok && !old_sel && active >= tp_min &&
+                                      strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, q_idx + t0 * kIdxQW,
+                                                                                 steps0, nb, m.sel_batch, m.max_blocks, s,
+                                                                                 m.sel_scores, m.attn, tp_bytes, m.cs, active);
+#endif
+                            if (!identity && !tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, q_idx + t0 * kIdxQW,
+                                                                                 steps0, nb, score_stride, s, m.sel_scores,
+                                                                                 m.cs, active)))
+                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_idx + t0 * kIdxQW, steps0, nb,
+                                                                  score_stride, s, m.sel_scores, m.cs, active);
+                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, score_stride, m.cap, s,
+                                                            m.sel_ids + t0 * m.cap, m.cs, active);
+#if !defined(STRATA_GPU_METAL)
+                            // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
+                            // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the
+                            // rest of m.attn past the two-pass scratch when it is large enough (the attention below writes
+                            // m.attn after the comparison), else the stage's own buffers on its own card (freed with m.owned)
+                            if (tp_call && tp_check) {
+                                const size_t want_sc = (size_t) m.sel_batch * (size_t) m.max_blocks, want_ids = (size_t) m.sel_batch * (size_t) m.cap;
+                                const uint64_t at = (strata::kernels::qsa_two_pass_scratch_bytes(m.sel_batch, m.max_blocks) + 255u) & ~uint64_t(255u);
+                                const uint64_t at_ids = at + (((uint64_t) want_sc * 4u + 255u) & ~uint64_t(255u));
+                                float* ref_sc = nullptr;
+                                int32_t* ref_ids = nullptr;
+                                if (at_ids + (uint64_t) want_ids * 4u <= tp_bytes) {
+                                    ref_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.attn) + at);
+                                    ref_ids = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(m.attn) + at_ids);
+                                } else {
+                                    // a larger need takes a new pair; the smaller one stays in m.owned until release
+                                    if (want_sc > m.tp_ref_sc_n || want_ids > m.tp_ref_ids_n) {
+                                        float* own_sc = nullptr;
+                                        int32_t* own_ids = nullptr;
+                                        const bool ok = cudaMalloc((void**) &own_sc, want_sc * 4) == cudaSuccess &&
+                                                        cudaMalloc((void**) &own_ids, want_ids * 4) == cudaSuccess;
+                                        if (own_sc) m.owned.push_back(own_sc);
+                                        if (own_ids) m.owned.push_back(own_ids);
+                                        if (!ok) {
+                                            err = "STRATA_SELECT_TWO_PASS_CHECK: no room for its buffers";
+                                            return false;
+                                        }
+                                        m.tp_ref_sc = own_sc;
+                                        m.tp_ref_ids = own_ids;
+                                        m.tp_ref_sc_n = want_sc;
+                                        m.tp_ref_ids_n = want_ids;
+                                    }
+                                    ref_sc = m.tp_ref_sc;
+                                    ref_ids = m.tp_ref_ids;
+                                }
+                                if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, q_idx + t0 * kIdxQW, steps0, nb,
+                                                                          m.max_blocks, s, ref_sc, m.cs, active)) {
+                                    err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
+                                    return false;
+                                }
+                                strata::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
+                                strata::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+                                                                    m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs);
+                            }
+#endif
+                        }
+                        // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
+                        // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
+                        if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
+                            std::vector<int32_t> ids((size_t) (rows * m.cap));
+                            cudaMemcpyAsync(ids.data(), m.sel_ids, ids.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                            cudaStreamSynchronize(m.cs);
+                            double sum_w = 0, sum_u = 0;
+                            for (int64_t t0 = 0; t0 + 16 <= rows; t0 += 16) {
+                                std::vector<int32_t> u;
+                                for (int64_t t = t0; t < t0 + 16; ++t) {
+                                    const int64_t w = steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+                                    sum_w += (double) w;
+                                    u.insert(u.end(), ids.begin() + t * m.cap, ids.begin() + t * m.cap + w);
+                                }
+                                std::sort(u.begin(), u.end());
+                                sum_u += (double) (std::unique(u.begin(), u.end()) - u.begin());
+                            }
+                            std::fprintf(stderr, "strata prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
+                                                 "cells one query at a time does\n", (long long) pos, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
+                        }
+                        // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
+                        // design's last question). Every query is selected again from the pooled keys and `dead` rounded
+                        // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
+                        // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
+                        if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
+                            static float *pooled16 = nullptr, *dead16 = nullptr;
+                            static int32_t* ids16 = nullptr;
+                            static double shared = 0, cells = 0;
+                            static long long queries = 0, same = 0, sel_queries = 0;
+                            const int64_t pooled_rows = st.idx_pooled_rows;
+                            if (pooled16 == nullptr &&
+                                (cudaMalloc((void**) &pooled16, (size_t) pooled_rows * s.idx_dim * 4) != cudaSuccess ||
+                                 cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
+                                 cudaMalloc((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
+                                err = "STRATA_IDX_FP16_CHECK: no room for its buffers";
                                 return false;
                             }
-                            kv_pending = -1;
-                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                            core::qsa_kv_format(st),
-                                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
-                        pt.mark(kPfQsa, cs);
-                        pf_step("reading the prompt (batched, step sync): the K/V staged from RAM at layer", l);
-                    }
-                    // #579 #613 (HIP, opt-in A/B, STRATA_KV_HOST_DMA=1): the append writes the staging pool and the
-                    // resident slots only, and one DMA copies the chunk's blocks from the staging pool to the host copy
-                    // - no kernel writes host memory over PCIe.  The bytes every reader sees are the same (the staged
-                    // first block is complete; past the chunk's last cell nothing is read until a later append writes
-                    // it).  CUDA: the default (core/kv_host_dma.hpp: the kernel's own stores to the host copy ran at
-                    // about 0.24 GB/s, 50 us a prompt token); STRATA_KV_HOST_DMA=0 gives the kernel's stores back.
-#if defined(STRATA_USE_HIP)
-                    static const bool kv_host_dma = [] { const char* e = std::getenv("STRATA_KV_HOST_DMA"); return e && e[0] == '1'; }();
-#else
-                    static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
+                            round_f16(st.idx_pooled, pooled16, pooled_rows * s.idx_dim, m.cs);
+                            round_f16(st.idx_dead, dead16, s.idx_dim, m.cs);
+                            for (int64_t t0 = 0; t0 < rows; t0 += m.sel_batch) {
+                                const int64_t nb = std::min(m.sel_batch, rows - t0);
+                                const int32_t* steps0 = steps + t0 * strata::kernels::kStepCount;
+                                strata::kernels::qsa_block_scores(pooled16, dead16, q_idx + t0 * kIdxQW, steps0, nb,
+                                                                  m.max_blocks, s, m.sel_scores, m.cs);
+                                strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                                ids16 + t0 * m.cap, m.cs);
+                            }
+                            std::vector<int32_t> a((size_t) (rows * m.cap)), b((size_t) (rows * m.cap));
+                            cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                            cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                            cudaStreamSynchronize(m.cs);
+                            for (int64_t t = 0; t < rows; ++t) {
+                                const int64_t w = steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+                                const int32_t *x = a.data() + t * m.cap, *y = b.data() + t * m.cap;
+                                int64_t i = 0, j = 0, c = 0;
+                                while (i < w && j < w) {
+                                    if (x[i] == y[j]) { ++c; ++i; ++j; } else if (x[i] < y[j]) ++i; else ++j;
+                                }
+                                ++queries;
+                                same += c == w;
+                                if (pos + t + 1 > m.cap) { ++sel_queries; shared += (double) c; cells += (double) w; }
+                            }
+                            if (qsa_index + 1 == g.n_qsa_layers())
+                                std::fprintf(stderr, "strata prefill: FP16 indexer keys: %lld of %lld selections identical; "
+                                                     "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
+                                             same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
+                        }
+                        // STRATA_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
+                        // STRATA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, rows, cap} + rows*cap cells,
+                        // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question).
+                        // STRATA_QSA_DUMP_LAYER=i: QSA layer i only; STRATA_QSA_DUMP_STEPS=1: each record then ends with the
+                        // rows * kStepCount steps too (tests/cuda/pa_bench.cpp replays such a record)
+                        if (static const char* dump = std::getenv("STRATA_QSA_DUMP"); dump != nullptr) {
+                            static const long long last = std::getenv("STRATA_QSA_DUMP_LAST")
+                                                              ? std::atoll(std::getenv("STRATA_QSA_DUMP_LAST")) : 4096;
+                            static const int only = std::getenv("STRATA_QSA_DUMP_LAYER") ? std::atoi(std::getenv("STRATA_QSA_DUMP_LAYER")) : -1;
+                            if (pos + rows > (packed ? pos + rows : pos0 + n) - last && (only < 0 || only == (int) qsa_index)) {
+                                std::vector<int32_t> h((size_t) (rows * m.cap));
+                                cudaMemcpyAsync(h.data(), m.sel_ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                                cudaStreamSynchronize(m.cs);
+                                if (std::FILE* f = std::fopen(dump, "ab")) {
+                                    const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) pos, (int32_t) rows, (int32_t) m.cap};
+                                    std::fwrite(hdr, 4, 4, f);
+                                    std::fwrite(h.data(), 4, h.size(), f);
+                                    if (std::getenv("STRATA_QSA_DUMP_STEPS")) {
+                                        std::vector<int32_t> sv((size_t) (rows * strata::kernels::kStepCount));
+                                        cudaMemcpy(sv.data(), steps, sv.size() * 4, cudaMemcpyDeviceToHost);
+                                        std::fwrite(sv.data(), 4, sv.size(), f);
+                                    }
+                                    std::fclose(f);
+                                }
+                            }
+                        }
+                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+                                                                           : core::qsa_attn_pools(st);
+                        pt.mark(kPfQsaAttn, cs);
+                        // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
+                        // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
+                        // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
+                        // V dequantized from its q4_0 blocks to fp16 at gather)
+                        static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
+                        const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                                           strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, steps, m.cap, s, q_full,
+                                                                                        attn_h, ld_a > 0 ? ld_a : ZV, rows, m.cs);
+                        {
+                            static bool told = false;   // once: which of the two fusions this run took
+                            if (!told) {
+                                told = true;
+                                std::fprintf(stderr, "strata prefill: QSA layers: norm + rope in one pass %s, attention gate in the attention epilogue %s\n",
+                                             qsa_fuse_nr() ? "on" : "off", gated ? "on" : "off");
+                            }
+                        }
+                        // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
+                        // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
+                        // queries a batch in the same scratch; any refusal or launch failure runs the loop below
+                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, steps, m.cap, s,
+                                                                                            m.attn, rows, m.cs)))
+#if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
+                            if (!(strata::kernels::pattn_mode() != 0 &&
+                                  strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, steps, m.cap, s, m.attn_scratch,
+                                                                   (uint64_t) m.attn_batch *
+                                                                       strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
+                                                                   m.attn, rows, m.cs)))
 #endif
-                    const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
-                    const auto routing = st.host.routing_only();
-                    const auto* host_w = host_by_dma ? (routing.gpu.directory ? &routing : nullptr) : &st.host;
-                    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
-                        // streamed: each half writes its part of the host copy and of the staging pool
-                        strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
-                        const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
-                                                           hv = strata::kernels::kv_hybrid_v_half(st.host),
-                                                           sk = strata::kernels::kv_hybrid_k_half(m.stage),
-                                                           sv = strata::kernels::kv_hybrid_v_half(m.stage);
-                        const bool mirror = st.host.present();
-                        kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
-                                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, mirror ? &hk : nullptr,
-                                  staged ? &sk : nullptr);
-                        strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                                      mirror ? &hv : nullptr, staged ? &sv : nullptr);
-                    } else {
-                        if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
-                            strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
-                            strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
-                        }
-                        if (st.kv_q4)
-                            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                                          host_w, staged ? &m.stage : nullptr);
-                        else
-                            kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
-                        if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st), p0 / s.page_size,
-                                                                (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                            for (int64_t t0 = 0; t0 < rows; t0 += m.attn_batch) {
+                                const int64_t nb = std::min(m.attn_batch, rows - t0);
+                                strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
+                                                                       steps + t0 * strata::kernels::kStepCount, m.cap,
+                                                                       s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
+                            }
+                        if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, rows * kNHead, m.cs);
+                        pt.mark(kPfQsa, cs);
+                        if (!gated) gate_attn(m.attn, q_full, attn_h, rows, m.cs, ld_a);
                     }
-                    if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        split_q(m.Qf, m.q, T, m.cs);
-                        rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
-                        rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
-                    }
-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
-                    if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
-                        rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), m.cs);
-                    }
-                    // the indexer appends, token by token; then scores + selection for many queries at once:
-                    // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                    pt.mark(kPfQsaIdx, cs);
-                    // C-2: the chunk's appends in three launches instead of one per token (the same end state:
-                    // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
-                    try {
-                        static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
-                        if (!per_token) {
-                            strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
-                                                                             EPS, ib, s, st.max_cells,
-                                                                             strata::kernels::rope_scaling(), m.cs);
-                        }
-                        for (int64_t t = 0; per_token && t < T; ++t) {
-                            const int32_t* step_t = m.steps_dev + t * strata::kernels::kStepCount;
-                            strata::kernels::native_qsa_indexer_append(m.idx_raw + t * 128, step_t + strata::kernels::kStepPos, 0,
-                                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                                       strata::kernels::rope_scaling(), m.cs);
-                        }
-                    } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
-                    // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
-                    // reads them (query side, selection, attention, output projection, the MoE half) has a
-                    // consumer left, so the layer ends here.
                     if (kva_state_only) {
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
@@ -5923,242 +6268,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         give_back(consumed);
                         break;
                     }
-                    pt.mark(kPfQsaSel, cs);
-                    int64_t score_stride = m.max_blocks, score_batch = m.sel_batch;
-                    bool identity = false;
-#if !defined(STRATA_GPU_METAL)
-                    // STRATA_SELECT_TWO_PASS=1 (qsa_two_pass.hpp): the tensor-core scorer's calls whose last query has
-                    // STRATA_SELECT_TWO_PASS_MIN blocks or more score every block in single-pass TF32 and again in 3xTF32
-                    // only where the error bound reaches the cut-off; qsa_block_topk below returns the same cells.  Its
-                    // scratch is m.attn, which the attention below writes and nothing reads before; the key norms are
-                    // this layer's and chunk's (the indexer appends above are complete)
-                    static const bool tp_on = strata::kernels::qsa_two_pass_on();
-                    static const bool tp_check = tp_on && strata::kernels::qsa_two_pass_check_on();
-                    static const int64_t tp_min = strata::kernels::qsa_two_pass_min_blocks();
-                    const uint64_t tp_bytes = (uint64_t) m.T * ZV * sizeof(float);
-                    const int64_t tp_nbid = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
-                                                                                    strata::kernels::kStepNBid)] : 0;
-                    const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
-                                       strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
-                                                                          m.attn, tp_bytes, m.cs);
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-                    // The final step bounds every query, including its incomplete block. Pack more rows into
-                    // the same scratch when the live prefix is much shorter than the configured context.
-                    static const bool pack_scores = [] {
-                        const char* v = std::getenv("STRATA_PF_PACK_SCORES");
-                        return v && v[0] == '1';
-                    }();
-                    if (pack_scores && !tp_on) {
-                        score_stride = std::min(m.max_blocks, (tp_nbid + 32) & ~int64_t(31));
-                        score_batch = std::min(T, m.sel_batch * m.max_blocks / score_stride);
-                        const auto* last = m.steps_host.data() + (T - 1) * strata::kernels::kStepCount;
-                        identity = last[strata::kernels::kStepNKv] <= last[strata::kernels::kStepWidth];
-                    }
-#endif
-#endif
-                    for (int64_t t0 = 0; t0 < T; t0 += score_batch) {
-                        const int64_t nb = std::min(score_batch, T - t0);
-                        const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
-                        // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
-                        const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
-                                                                                strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
-                        // STRATA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                        bool tp_call = false;
-#if !defined(STRATA_GPU_METAL)
-                        tp_call = tp_ok && !old_sel && active >= tp_min &&
-                                  strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.sel_batch, m.max_blocks, s,
-                                                                             m.sel_scores, m.attn, tp_bytes, m.cs, active);
-#endif
-                        if (!identity && !tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, score_stride, s, m.sel_scores,
-                                                                             m.cs, active)))
-                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              score_stride, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, score_stride, m.cap, s,
-                                                        m.sel_ids + t0 * m.cap, m.cs, active);
-#if !defined(STRATA_GPU_METAL)
-                        // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
-                        // queries, compared with the two-pass ones (counts at the prompt's end).  Their buffers are the
-                        // rest of m.attn past the two-pass scratch when it is large enough (the attention below writes
-                        // m.attn after the comparison), else the stage's own buffers on its own card (freed with m.owned)
-                        if (tp_call && tp_check) {
-                            const size_t want_sc = (size_t) m.sel_batch * (size_t) m.max_blocks, want_ids = (size_t) m.sel_batch * (size_t) m.cap;
-                            const uint64_t at = (strata::kernels::qsa_two_pass_scratch_bytes(m.sel_batch, m.max_blocks) + 255u) & ~uint64_t(255u);
-                            const uint64_t at_ids = at + (((uint64_t) want_sc * 4u + 255u) & ~uint64_t(255u));
-                            float* ref_sc = nullptr;
-                            int32_t* ref_ids = nullptr;
-                            if (at_ids + (uint64_t) want_ids * 4u <= tp_bytes) {
-                                ref_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.attn) + at);
-                                ref_ids = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(m.attn) + at_ids);
-                            } else {
-                                // a larger need takes a new pair; the smaller one stays in m.owned until release
-                                if (want_sc > m.tp_ref_sc_n || want_ids > m.tp_ref_ids_n) {
-                                    float* own_sc = nullptr;
-                                    int32_t* own_ids = nullptr;
-                                    const bool ok = cudaMalloc((void**) &own_sc, want_sc * 4) == cudaSuccess &&
-                                                    cudaMalloc((void**) &own_ids, want_ids * 4) == cudaSuccess;
-                                    if (own_sc) m.owned.push_back(own_sc);
-                                    if (own_ids) m.owned.push_back(own_ids);
-                                    if (!ok) {
-                                        err = "STRATA_SELECT_TWO_PASS_CHECK: no room for its buffers";
-                                        return false;
-                                    }
-                                    m.tp_ref_sc = own_sc;
-                                    m.tp_ref_ids = own_ids;
-                                    m.tp_ref_sc_n = want_sc;
-                                    m.tp_ref_ids_n = want_ids;
-                                }
-                                ref_sc = m.tp_ref_sc;
-                                ref_ids = m.tp_ref_ids;
-                            }
-                            if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                      m.max_blocks, s, ref_sc, m.cs, active)) {
-                                err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
-                                return false;
-                            }
-                            strata::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
-                            strata::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
-                                                                m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs);
-                        }
-#endif
-                    }
-                    // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
-                    // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
-                    if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
-                        std::vector<int32_t> ids((size_t) (T * m.cap));
-                        cudaMemcpyAsync(ids.data(), m.sel_ids, ids.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
-                        double sum_w = 0, sum_u = 0;
-                        for (int64_t t0 = 0; t0 + 16 <= T; t0 += 16) {
-                            std::vector<int32_t> u;
-                            for (int64_t t = t0; t < t0 + 16; ++t) {
-                                const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
-                                sum_w += (double) w;
-                                u.insert(u.end(), ids.begin() + t * m.cap, ids.begin() + t * m.cap + w);
-                            }
-                            std::sort(u.begin(), u.end());
-                            sum_u += (double) (std::unique(u.begin(), u.end()) - u.begin());
-                        }
-                        std::fprintf(stderr, "strata prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
-                                             "cells one query at a time does\n", (long long) p0, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
-                    }
-                    // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
-                    // design's last question). Every query is selected again from the pooled keys and `dead` rounded
-                    // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
-                    // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
-                        static float *pooled16 = nullptr, *dead16 = nullptr;
-                        static int32_t* ids16 = nullptr;
-                        static double shared = 0, cells = 0;
-                        static long long queries = 0, same = 0, sel_queries = 0;
-                        const int64_t rows = st.idx_pooled_rows;
-                        if (pooled16 == nullptr &&
-                            (cudaMalloc((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
-                            err = "STRATA_IDX_FP16_CHECK: no room for its buffers";
-                            return false;
-                        }
-                        round_f16(st.idx_pooled, pooled16, rows * s.idx_dim, m.cs);
-                        round_f16(st.idx_dead, dead16, s.idx_dim, m.cs);
-                        for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                            const int64_t nb = std::min(m.sel_batch, T - t0);
-                            const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
-                            strata::kernels::qsa_block_scores(pooled16, dead16, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                            ids16 + t0 * m.cap, m.cs);
-                        }
-                        std::vector<int32_t> a((size_t) (T * m.cap)), b((size_t) (T * m.cap));
-                        cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
-                        for (int64_t t = 0; t < T; ++t) {
-                            const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
-                            const int32_t *x = a.data() + t * m.cap, *y = b.data() + t * m.cap;
-                            int64_t i = 0, j = 0, c = 0;
-                            while (i < w && j < w) {
-                                if (x[i] == y[j]) { ++c; ++i; ++j; } else if (x[i] < y[j]) ++i; else ++j;
-                            }
-                            ++queries;
-                            same += c == w;
-                            if (p0 + t + 1 > m.cap) { ++sel_queries; shared += (double) c; cells += (double) w; }
-                        }
-                        if (qsa_index + 1 == g.n_qsa_layers())
-                            std::fprintf(stderr, "strata prefill: FP16 indexer keys: %lld of %lld selections identical; "
-                                                 "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
-                                         same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
-                    }
-                    // STRATA_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
-                    // STRATA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
-                    // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question).
-                    // STRATA_QSA_DUMP_LAYER=i: QSA layer i only; STRATA_QSA_DUMP_STEPS=1: each record then ends with the
-                    // T * kStepCount steps too (tests/cuda/pa_bench.cpp replays such a record)
-                    if (static const char* dump = std::getenv("STRATA_QSA_DUMP"); dump != nullptr) {
-                        static const long long last = std::getenv("STRATA_QSA_DUMP_LAST")
-                                                          ? std::atoll(std::getenv("STRATA_QSA_DUMP_LAST")) : 4096;
-                        static const int only = std::getenv("STRATA_QSA_DUMP_LAYER") ? std::atoi(std::getenv("STRATA_QSA_DUMP_LAYER")) : -1;
-                        if (p0 + T > pos0 + n - last && (only < 0 || only == (int) qsa_index)) {
-                            std::vector<int32_t> h((size_t) (T * m.cap));
-                            cudaMemcpyAsync(h.data(), m.sel_ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            cudaStreamSynchronize(m.cs);
-                            if (std::FILE* f = std::fopen(dump, "ab")) {
-                                const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
-                                std::fwrite(hdr, 4, 4, f);
-                                std::fwrite(h.data(), 4, h.size(), f);
-                                if (std::getenv("STRATA_QSA_DUMP_STEPS")) {
-                                    std::vector<int32_t> sv((size_t) (T * strata::kernels::kStepCount));
-                                    cudaMemcpy(sv.data(), m.steps_dev, sv.size() * 4, cudaMemcpyDeviceToHost);
-                                    std::fwrite(sv.data(), 4, sv.size(), f);
-                                }
-                                std::fclose(f);
-                            }
-                        }
-                    }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                       : core::qsa_attn_pools(st);
-                    pt.mark(kPfQsaAttn, cs);
-                    // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-                    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
-                    // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
-                    // V dequantized from its q4_0 blocks to fp16 at gather)
-                    static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
-                                       strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
-                    {
-                        static bool told = false;   // once: which of the two fusions this run took
-                        if (!told) {
-                            told = true;
-                            std::fprintf(stderr, "strata prefill: QSA layers: norm + rope in one pass %s, attention gate in the attention epilogue %s\n",
-                                         qsa_fuse_nr() ? "on" : "off", gated ? "on" : "off");
-                        }
-                    }
-                    // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
-                    // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
-                    // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.attn, T, m.cs)))
-#if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
-                        if (!(strata::kernels::pattn_mode() != 0 &&
-                              strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
-                                                               (uint64_t) m.attn_batch *
-                                                                   strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
-                                                               m.attn, T, m.cs)))
-#endif
-                        for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                            const int64_t nb = std::min(m.attn_batch, T - t0);
-                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
-                                                                   m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
-                        }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
-                    pt.mark(kPfQsa, cs);
-                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
@@ -8599,8 +8708,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                 if (half == 1 && !block_taps && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
 #endif
-                    strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
-                                                  (int) HC, (int) tap_rows, m.cs);
+                    capture_taps(m.R, (int) HC, (int) l);
 #endif
             }
         }
@@ -8799,9 +8907,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
-        if (tap_rows > 0 && deliver_taps) {
+        if (tap_rows > 0 && (packed || deliver_taps)) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-            if (!deliver_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
+            if (packed) {
+                int64_t first = 0;
+                for (const auto& seg : *packed) {
+                    if (seg.taps) {
+                        const strata::kernels::MropeTableScope rope_scope(seg.mrope);
+                        if (!seg.taps(tap_dev_ + (first - tap_t0) * tap_stride, seg.n, seg.pos0, err)) return false;
+                    }
+                    first += seg.n;
+                }
+            } else if (!deliver_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         }
 #endif
         if (!slot && (on_chunk || on_stage_chunk)) {
@@ -8826,15 +8943,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
+    if (packed) {
+        int64_t end = 0;
+        for (const SlotSegment& seg : *packed) {
+            end += seg.n;
+            auto& pv = seg.session->ple_prev;
+            pv[0] = seg.n == 1 ? pv[1] : (int32_t) tokens[end - 2];
+            pv[1] = (int32_t) tokens[end - 1];
+        }
+    } else
 #ifdef STRATA_WITH_LOOP
-    if (cyc_vis_ == nullptr || cyc_vis_->owner_first) {   // (a cyclic stage's later visits read the same tokens again)
+    if (cyc_vis_ == nullptr || cyc_vis_->owner_first)   // later cyclic visits read the same tokens again
+#endif
+    {
         ss.ple_prev[0] = prev[0];
         ss.ple_prev[1] = prev[1];
     }
-#else
-    ss.ple_prev[0] = prev[0];
-    ss.ple_prev[1] = prev[1];
-#endif
     if (std::getenv("STRATA_DBG_NAN") != nullptr) {   // debug: the state the prompt leaves for the token path
         cudaStreamSynchronize(m.cs);
         auto bad = [&](const float* d, int64_t n) {

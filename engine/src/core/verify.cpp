@@ -944,6 +944,23 @@ bool Verifier::tapping_chain() const {
     return have == tap_total();
 }
 
+bool Verifier::stage_prefilled_tap(int row, const float* tap, std::string& err) {
+    if (!v3_requests_ || lb_ != 0 || !last_stage() || !tap_dev_ || !tap || row < 0 || row >= max_t_) {
+        err = "verify: invalid V3 prefilled tap row";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    const size_t stride = tap_layers_.size() * (size_t) g_->n_embd;
+    const size_t offset = (size_t) row * stride;
+    cudaError_t e = cudaMemcpyAsync(tap_dev_ + offset, tap, stride * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+    if (e == cudaSuccess && h_tap_)
+        e = cudaMemcpyAsync(h_tap_ + offset, tap_dev_ + offset, stride * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+    // The next prefill segment can overwrite tap on a different stream as soon as its callback returns.
+    if (e == cudaSuccess) e = cudaStreamSynchronize(cs_);
+    if (e != cudaSuccess) { err = std::string("verify: staging prefilled tap: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
 bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err) {
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
@@ -4019,13 +4036,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
-    head_bitplane_used_ = false;
+    if (!run_head(T, cs, fuse_head_gr, &head_bitplane_used_, err)) return false;
+    stamp(g.n_layers, 1, 0);
+    if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    return true;
+}
+
+bool Verifier::run_head(int T, cudaStream_t cs, bool fuse_head_gr, bool* bitplane_result, std::string& err) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    const WeightTable& wt = *wt_;
+    SessionState& ss = *ss_;
+    const int64_t N = g.n_embd, HC = g.hc;
+    auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
+    bool bitplane_used = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
-        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
+        const bool use_bitplane = bitplane_result != nullptr && head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
@@ -4127,7 +4157,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                        head_bitplane_used_ = true;
+                        bitplane_used = true;
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -4147,7 +4177,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    head_bitplane_used_ = true;
+                    bitplane_used = true;
                 } else {
                     native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 }
@@ -4159,7 +4189,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!bitplane_used && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -4172,8 +4202,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
     }
-    stamp(g.n_layers, 1, 0);
-    if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    if (bitplane_result) *bitplane_result = bitplane_used;
     return true;
 }
 
@@ -7129,6 +7158,48 @@ bool Verifier::commit_solo_slot(int slot, int n_keep, std::string& err) {
     const bool ok = commit(n_keep, err);
     ss_ = main;
     return ok;
+}
+
+bool Verifier::sample_prefilled_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos,
+                                     const float* residuals, const int* offsets, int32_t* out, std::string& err) {
+    if (!v3_requests_ || lb_ != 0 || !last_stage() || S < 1 || S > max_t_ ||
+        !rows || !tokens || !pos || !residuals || !offsets || !out) {
+        err = "verify: invalid single-device V3 prefilled window";
+        return false;
+    }
+    for (int t = 0; t < S; ++t) {
+        if (rows[t] < 0 || rows[t] >= n_slots() || offsets[t] < 0 ||
+            pos[t] < 0 || pos[t] >= slots_[(size_t) rows[t]]->max_cells ||
+            std::find(rows, rows + t, rows[t]) != rows + t) {
+            err = "verify: invalid prefilled row or duplicate slot";
+            return false;
+        }
+    }
+    if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
+    const OnDevice on_device(device_);
+    const size_t stride = (size_t) g_->hc * g_->n_embd;
+    for (int t = 0; t < S; ++t) {
+        const cudaError_t e = cudaMemcpyAsync(R_ + (size_t) t * stride, residuals + (size_t) offsets[t] * stride,
+                                               stride * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+        if (e != cudaSuccess) { err = std::string("verify: staging prefilled residual: ") + cudaGetErrorString(e); return false; }
+    }
+
+    // Prefill already applied the last layer's write to R. Keep full logits available for
+    // sample_rows and copy_logits; neither a decoder window nor a slot commit is needed.
+    split_logits_materialized_ = false;
+    last_batch_ = false;
+    if (!run_head(S, cs_, false, nullptr, err)) return false;
+    last_t_ = S;
+    std::copy_n(rows, S, last_rows_);
+    std::copy_n(tokens, S, last_tokens_);
+    std::copy_n(pos, S, last_pos_b_);
+    if (!sample_rows(S, err)) return false;
+    // Plain greedy rows keep the head's argmax; sample_rows doesn't synchronize in that case.
+    const cudaError_t e = cudaStreamSynchronize(cs_);
+    if (e != cudaSuccess) { err = std::string("verify: prefilled head: ") + cudaGetErrorString(e); return false; }
+    for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    note_nonfinite(S, last_pos_b_);
+    return true;
 }
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,

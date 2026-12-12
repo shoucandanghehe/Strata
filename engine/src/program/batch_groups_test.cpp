@@ -145,6 +145,45 @@ int main() {
         }
         check(fair && mixed.reader(requests) == requests.size() && slices == 21,
               "a sustained fast decoder and three readers progress in bounded rotating slices");
+        ContinuousBatch coalesced;
+        coalesced.chunk_text = true;
+        coalesced.short_read = 64;
+        coalesced.pack_ms = 192;
+        for (auto& s : requests) {
+            s.active = s.rd_on = true;
+            s.p = 0;
+            s.rd_at = 1;
+            s.rd.resize(2049);
+        }
+        auto group = coalesced.pack(requests, 2048, 16);
+        check(group.reads.size() == 4 && group.prompt_rows == 2048 && group.decode.empty() &&
+              std::all_of(group.reads.begin(), group.reads.end(), [](auto r) { return r.rows == 512; }),
+              "four readers share one full prompt budget");
+        requests[0].rd_on = false;
+        requests[1].p = 4096;
+        requests[1].add_cut(4105);
+        group = coalesced.pack(requests, 2048, 16);
+        check(group.decode == std::vector<size_t>{0} && group.reads.size() == 3 && group.reads[0].rows == 9 &&
+              group.prompt_rows == 192 && group.reads[1].rows + group.reads[2].rows == 183,
+              "reserve a real decode input and redistribute a checkpoint-limited reader's share");
+        coalesced.consumed(1, group.prompt_rows, 96);
+        coalesced.verified(32, true);
+        check(coalesced.pack(requests, 2048, 16).reads.empty(), "a costly mixed pass yields to regular decoding");
+        coalesced.verified(192, true);
+        group = coalesced.pack(requests, 2048, 16);
+        check(group.prompt_rows == 384 && group.reads.front().lane == 2, "the next mixed pass grows to fit measured decode time");
+        coalesced.consumed(2, group.prompt_rows, 576);
+        coalesced.verified(576, true);
+        group = coalesced.pack(requests, 2048, 16);
+        check(group.prompt_rows == 128, "a slow pass shrinks the shared budget even when all readers are still active");
+        group = coalesced.pack(requests, 5, 16);
+        check(group.prompt_rows == 4 && std::all_of(group.reads.begin(), group.reads.end(), [](auto r) { return r.rows > 0; }),
+              "a non-divisible small budget still assigns each selected lane at least one row");
+        requests[2].stop = true;
+        check(coalesced.pack(requests, 2048, 16).reads.empty(), "process cancellation before collecting segment pointers");
+        requests[2].stop = false;
+        requests[2].rd_at = requests[2].rd.size();
+        check(coalesced.pack(requests, 2048, 16).reads.empty(), "the verifier samples a final prompt row separately");
         check(backed_extent(77 + 64, 4096, 1048576) == 4096 &&
               backed_extent(4090 + 64, 4096, 1048576) == 8192 &&
               backed_extent(9999 + 64, 4096, 10000) == 10000,

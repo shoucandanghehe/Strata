@@ -50799,6 +50799,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_ADAPTIVE_ROWS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3860,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:377"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Size Qwen4 fused IQ work by the number of prompt rows routed to each expert on sm_86.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_ALLOC_TRACE",
    "backends": [
     "cuda-hip"
@@ -76885,6 +76915,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_V3_CACHE_TAIL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17480,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:374"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Save the full committed prompt for append-only follow-ups in V3.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_V3_GRAPH_CACHE",
    "backends": [
     "cuda-hip"
@@ -76911,6 +76971,66 @@
    "status": "opt-in",
    "owner": "",
    "note": "Limit cached CUDA graph layouts in V3 to leave room for a long request.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_V3_PACK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17475,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:366"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Share one Qwen4 forward pass across prompt segments and active V3 decoders.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_V3_PACK_MS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18176,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "200",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:371"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Set the target milliseconds for a mixed V3 prompt and decode pass.",
    "retire_after": "",
    "retired_in": ""
   },
