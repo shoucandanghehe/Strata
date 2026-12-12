@@ -112,7 +112,7 @@ const shots = [
   ["15-send-while-answering", async () => {
     const p = await openPage(browser, mock, { width: 1100, height: 760, seed: on({ whileBusy: "queue" }) });
     await say(p, "#hold start a long answer");
-    await p.waitForFunction(() => busy !== null);
+    await p.waitForFunction(() => chat.busy !== null);
     await sleep(500);
     await say(p, "And then summarise it for me");
     await sleep(300);

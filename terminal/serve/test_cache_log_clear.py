@@ -79,6 +79,20 @@ class ConversationCacheClear(unittest.TestCase):
                     f.write(clear.rstrip("\n") + " (recovery pending)\n")
                 self.assertEqual(cache.poll(str(log), 0), before)
 
+    def test_ssd_read_is_distinct_from_restoring_the_matching_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            log.write_text("strata serve: conversation cache: SSD tier in cache, up to 32768 MiB\n"
+                           "strata serve: conversation cache: read 8191 tokens back from the SSD tier in 371.4 ms "
+                           "(this prompt starts with 4096 of them); on SSD 2, 311 MiB\n"
+                           "strata batch: request 11 restored 4096 cached prompt tokens from SSD in 138.4 ms\n")
+            cache = ConvCacheLog()
+            row = cache.poll(log, 0)
+            self.assertEqual((row["disk_cap_mib"], row["disk_read_tokens"], row["disk_read_ms"]), (32768, 8191, 371.4))
+            self.assertEqual((row["disk_restore_tokens"], row["disk_restore_ms"]), (4096, 138.4))
+            self.assertEqual(cache.poll(log, 0)["disk_reads"], 1)
+            self.assertNotIn("disk_read_ms", cache.poll(log, log.stat().st_size))
+
     def test_metrics_reports_a_completed_clear(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "strata.log"

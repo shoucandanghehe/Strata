@@ -121,6 +121,44 @@
   <!-- ============================ Monitor ============================ -->
   <section class="view view--monitor" id="view-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor" hidden>
     <div class="monitor">
+      <div id="workload" hidden>
+        <div class="st-card trends-card">
+          <div class="req-head">
+            <span class="card-title">Inference</span>
+            <span id="trend-time" class="muted small"></span>
+          </div>
+          <div id="trends" tabindex="0" role="group" aria-label="Inference history. Use the arrow keys to compare samples, Escape to return to live values."></div>
+        </div>
+        <div class="st-card traffic">
+          <div class="req-head"><span class="card-title">Live requests</span><span id="traffic-counts"></span></div>
+          <div class="table-wrap" id="traffic-wrap">
+            <table class="st-table">
+              <thead><tr><th>Request</th><th>Phase</th><th>Timeline</th><th>Prompt</th>
+                <th class="num">Reused</th><th class="num">Output</th><th class="num">Prefill t/s</th>
+                <th class="num">Decode t/s</th><th class="num">TTFT</th><th class="num">Elapsed</th></tr></thead>
+              <tbody id="traffic-body"></tbody>
+            </table>
+          </div>
+          <div id="request-detail" hidden>
+            <div class="req-head"><strong id="request-name"></strong>
+              <button type="button" class="st-btn st-btn--icon" id="request-close" aria-label="Close timeline">&times;</button>
+            </div>
+            <div id="request-phases"></div>
+          </div>
+        </div>
+        <div class="resources" id="resources">
+          <div class="st-card" id="pool-card" hidden>
+            <div class="req-head"><span class="card-title">Host KV pool</span><span id="pool-used" class="muted small"></span></div>
+            <div id="pool-track" class="pool-track"></div>
+            <div id="pool-counts"></div>
+            <div class="muted small" id="pool-disk"></div>
+          </div>
+          <div class="st-card" id="window-card" hidden>
+            <div class="req-head"><span class="card-title">Decode batch</span><span id="window-budget" class="muted small"></span></div>
+            <div id="window-data"></div>
+          </div>
+        </div>
+      </div>
       <div class="st-card state-card">
         <div class="state-card__head">
           <span class="card-title">Model state</span>
@@ -143,7 +181,7 @@
 
       <div class="monitor-row">
         <div class="st-card ctx-card">
-          <span class="card-title">Context fill</span>
+          <span class="card-title">Context fill <span class="muted small" id="ctx-request"></span></span>
           <div class="ctx-gauge">
             <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
               <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
@@ -348,6 +386,7 @@
 <script src="web/chatstore.js"></script>
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
+<script src="web/activity.js"></script>
 <script src="web/chats-ui.js"></script>
 <script src="web/app.js"></script>
 </body>

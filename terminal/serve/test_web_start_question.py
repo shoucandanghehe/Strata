@@ -121,7 +121,7 @@ class StartQuestion(unittest.TestCase):
     def test_the_page_never_calls_send_from_the_address(self):
         # the only things that call send() are the composer's own submit and the Enter key
         text = self.src.splitlines()
-        lines = [n for n, line in enumerate(text, 1) if re.search(r"\bsend\(\)", line.split("//")[0])]
+        lines = [n for n, line in enumerate(text, 1) if re.search(r"(?<!function )\bsend\(\)", line.split("//")[0])]
         self.assertTrue(lines)
         for n in lines:
             line = text[n - 1]

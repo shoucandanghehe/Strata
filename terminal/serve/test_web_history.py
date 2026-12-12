@@ -53,7 +53,7 @@ class OffIsThePageFromBefore(unittest.TestCase):
         self.assertIn("if (settings.chatList) await setChatList(true, false);", self.app)
 
     def test_with_the_list_off_one_chat_is_kept_as_before(self):
-        self.assertIn('if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }', self.ui)
+        self.assertIn('if (!listOn) { store.set("chat", H.cleanMessages(c.messages)); return; }', self.ui)
         self.assertIn('$("new-btn").hidden = on;', self.ui)                  # only the list's own New chat shows while it is on
 
     def test_pictures_and_files_are_kept_as_names_only(self):
@@ -67,16 +67,16 @@ class OffIsThePageFromBefore(unittest.TestCase):
                     self.assertNotRegex(call, r"chat|histor", f"{name}: {call}")
 
     def test_the_edit_controls_wait_for_a_finished_answer(self):
-        self.assertIn("const historyLocked = () => !!busy || !!panel || !!pending;", self.ui)
-        self.assertIn("$(\"s-list\").disabled = $(\"s-edit\").disabled = !!busy || !!panel;", self.app)
+        self.assertIn("const historyLocked = () => !!chat.busy || !!panel || !!chat.pending;", self.ui)
+        self.assertIn('$("s-list").disabled = $("s-edit").disabled = chatsBusy() || !!panel;', self.app)
 
     def test_an_interrupted_answer_keeps_what_was_written(self):
         self.assertIn("if (cut) m.interrupted = true;", self.app)
         self.assertIn("busy.cutAfterTool = true; return; }   // let the tool finish", self.app)
-        self.assertIn("settlePending(cut, !m.stopped && !m.error);", self.app)
+        self.assertIn("settlePending(owner, busy.cut, !m.stopped && !m.error);", self.app)
 
     def test_sending_while_busy_parks_nothing_unless_asked(self):
-        self.assertIn('const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";', self.app)
+        self.assertIn('const parksWhileBusy = () => chat.whileBusy === "queue" || chat.whileBusy === "interject";', self.app)
         self.assertIn("if (!parksWhileBusy()) return;", self.app)
 
 

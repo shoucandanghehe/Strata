@@ -700,6 +700,9 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
+    SSD_ON = re.compile(r"conversation cache: SSD tier in .+, up to (\d+) MiB")
+    SSD_READ = re.compile(r"conversation cache: read (\d+) tokens back from the SSD tier in (\d+\.\d+) ms")
+    SSD_RESTORE = re.compile(r"strata batch: request \d+ restored (\d+) cached prompt tokens from SSD in (\d+\.\d+) ms")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -791,9 +794,21 @@ class ConvCacheLog:
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue
+            if "from SSD in " in line and (m := self.SSD_RESTORE.search(line)):
+                self.state.update(disk_restore_tokens=int(m[1]), disk_restore_ms=float(m[2]))
+                continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
+                continue
+            if "SSD tier" in line:
+                if m := self.SSD_READ.search(line):
+                    self.state["disk_reads"] += 1
+                    self.state.update(disk_on=True, disk_read_tokens=int(m[1]), disk_read_ms=float(m[2]))
+                elif m := self.SSD_ON.search(line):
+                    self.state.update(disk_on=True, disk_cap_mib=int(m[1]))
+                elif "no SSD tier" in line:
+                    self.state["disk_on"] = False
                 continue
             m = self.EVENT.search(line)
             if m:
@@ -834,12 +849,82 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
 
 
 @dataclass
+class _RequestActivity:
+    """One Service request, including time before it owns a lane."""
+    started: float
+    # The stdout pump holds slot_cv and /metrics holds status_lock. Neither needs the other's lock.
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    engine: StrataEngine | None = None
+    gen: int | None = None
+    timeline: collections.deque = field(default_factory=lambda: collections.deque([{"state": "queued", "at_s": 0.0}], maxlen=128))
+    ttft_s: float | None = None
+    position: int = 0
+    reused: int = 0
+    prefill_tok_s: float = 0.0
+    generated: int = 0
+    dynamic: bool = False
+    samples: collections.deque = field(default_factory=lambda: collections.deque(maxlen=32))
+
+    def transition(self, state: str, now: float) -> None:
+        if self.timeline[-1]["state"] == state:
+            return
+        self.timeline.append({"state": state, "at_s": round(now - self.started, 3)})
+        self.samples.clear()
+        self.prefill_tok_s = 0.0
+
+    def bind(self, engine: StrataEngine, gen: int | None, dynamic: bool = False) -> None:
+        with self.lock:
+            self.engine, self.gen, self.dynamic = engine, gen, dynamic
+            # Only v2+ reports the initial binding. Until then a dynamic request may still be queued.
+            if not dynamic or not (engine.info.get("strata_v2") or engine.info.get("strata_v3")):
+                self.transition("reading", time.perf_counter())
+
+    def progress(self, state: str, position: int, reused: int | None = None, speed: float = 0.0) -> None:
+        with self.lock:
+            self.transition(state, time.perf_counter())
+            # A continuation's prefix includes our own output, not more of the original prompt.
+            if not self.generated:
+                self.position = position
+                if reused is not None:
+                    self.reused = reused
+            self.prefill_tok_s = speed
+
+    def token(self) -> None:
+        with self.lock:
+            now = time.perf_counter()
+            self.transition("decoding", now)
+            if self.ttft_s is None:
+                self.ttft_s = round(now - self.started, 3)
+            self.generated += 1
+            # Keep a window even for a fast burst of BTs.
+            if not self.samples or now - self.samples[-1][0] >= RATE_WINDOW_S / self.samples.maxlen:
+                self.samples.append((now, self.generated))
+
+    def timing(self, now: float) -> dict:
+        return {"timeline": list(self.timeline), "elapsed_s": round(now - self.started, 3), "ttft_s": self.ttft_s}
+
+    def view(self, row: dict) -> dict:
+        now = time.perf_counter()
+        state = self.timeline[-1]["state"]
+        speed = 0.0
+        if self.samples:
+            oldest = next((sample for sample in self.samples if now - sample[0] <= RATE_WINDOW_S), None)
+            if oldest:
+                speed = (self.generated - oldest[1] + 1) / max(RATE_MIN_SPAN_S, now - oldest[0])
+        return {"id": row["id"], "state": state, "prompt_tokens": row["prompt_tokens"],
+                "reused": self.reused, "position": row["prompt_tokens"] if self.generated else self.position,
+                "generated": self.generated, "tok_s": round(speed, 1), "prefill_tok_s": self.prefill_tok_s,
+                **self.timing(now)}
+
+
+@dataclass
 class _DynamicRequest:
     """BGEN's client survives changes of execution lane. Only the stdout pump advances its live counters."""
     client: int
     request_id: str | None
     prompt_tokens: int
     started: float
+    activity: _RequestActivity | None = None
     lines: queue.Queue[str | dict[str, int] | None] = field(default_factory=queue.Queue)
     state: str = "reading"
     lane: int | None = None
@@ -857,6 +942,8 @@ class _DynamicRequest:
             if self.first_token is None:
                 self.first_token = time.time()
             self.state = "decoding"
+            if self.activity is not None:
+                self.activity.token()
             self.lines.put(line)
         elif event == "BDONE":
             self.lane = None
@@ -881,6 +968,10 @@ class _DynamicRequest:
                     self.prompt_read = int(value)
                 elif key == "read_ms":
                     self.read_ms = int(value)
+            if self.activity is not None:
+                speed = (round(self.prompt_read * 1000 / self.read_ms, 1)
+                         if event == "BPROGRESS" and self.read_ms and self.prompt_read is not None else 0.0)
+                self.activity.progress(self.state, self.position, self.reused, speed)
             if event == "BPROGRESS" and self.reused is not None and self.read_ms is not None:
                 self.lines.put({"processed": self.position, "total": self.prompt_tokens,
                                 "cache": self.reused, "time_ms": self.read_ms})
@@ -890,6 +981,19 @@ class _DynamicRequest:
                 "position": self.position, "prompt_tokens": self.prompt_tokens, "prompt_read": self.prompt_read,
                 "reused": self.reused, "read_ms": self.read_ms, "generated": self.generated, "elapsed_s": round(now - self.started, 1),
                 "tok_s": round(self.generated / max(1e-6, now - self.first_token), 1) if self.first_token else None}
+
+
+@dataclass(frozen=True)
+class _DecodeWindows:
+    """V3STAT: cumulative decode work since engine start, then the last decode window."""
+    windows: int
+    request_steps: int
+    rows: int
+    df2_steps: int
+    df2_offered: int
+    df2_accepted: int
+    last_requests: int
+    last_rows: int
 
 
 class StrataEngine:
@@ -974,6 +1078,7 @@ class StrataEngine:
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
+        self.decode_windows: _DecodeWindows | None = None
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
@@ -1276,6 +1381,14 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if line.startswith("V3STAT "):
+                fields = line.split()
+                if self.proc is proc and len(fields) == 9:
+                    try:
+                        self.decode_windows = _DecodeWindows(*map(int, fields[1:]))
+                    except ValueError:
+                        pass
+                continue
             if line.startswith("BSTEP"):               # optional V3 step trace
                 continue
             if line.startswith("BCAPACITY"):
@@ -1293,10 +1406,15 @@ class StrataEngine:
                     continue
                 f = line.split()
                 try:
-                    self.pool = {"cells": int(f[1]), "free": int(f[2]), "main": int(f[3]),
-                                 "slots": [int(x) for x in f[4].split(",")] if f[4] != "-" else []}
+                    pool = {"cells": int(f[1]), "free": int(f[2]), "main": int(f[3]),
+                            "slots": [int(x) for x in f[4].split(",")] if f[4] != "-" else []}
                     if len(f) > 5:
-                        self.pool["detached"] = int(f[5])
+                        pool["detached"] = int(f[5])
+                    for part in f[6:]:
+                        name, _, value = part.partition("=")
+                        if name in ("shared", "private"):
+                            pool[name] = int(value)
+                    self.pool = pool
                 except (IndexError, ValueError):
                     pass
                 continue
@@ -1348,6 +1466,7 @@ class StrataEngine:
                 if self.proc is proc and self.resident_count is not None:
                     self.resident_count = 0
                     self.pool = None
+                    self.decode_windows = None
                 self.slot_cv.notify_all()
 
     def death_note(self) -> str:
@@ -1898,6 +2017,7 @@ class StrataEngine:
         stopped = False
         beat = time.monotonic()
         held = NO_LINE                               # a line read while looking for a token's LP line
+        activity = getattr(cancel, "_strata_activity", None)
         born = getattr(self, "gen", None)
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
 
@@ -1956,6 +2076,8 @@ class StrataEngine:
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    if activity is not None:
+                        activity.progress("reading", int(f[1]), speed=self.prefill_tok_s_mean or 0.0)
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -1964,7 +2086,9 @@ class StrataEngine:
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
-                    self.reused = int(line.split()[1])
+                    reused = self.reused = int(line.split()[1])
+                    if activity is not None:
+                        activity.progress("reading", reused, reused)
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
@@ -1980,6 +2104,8 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+                    if activity is not None:
+                        activity.progress("paused", self._yielded[1])
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
@@ -2499,6 +2625,7 @@ class StrataEngine:
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         request = None
+        activity = getattr(cancel, "_strata_activity", None)
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
@@ -2559,6 +2686,8 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    if activity is not None:
+                        activity.bind(self, born)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", born)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2626,7 +2755,7 @@ class StrataEngine:
                             while slot in clients:
                                 slot = (slot + 1) & 0x7fffffff
                             self._next_client = (slot + 1) & 0x7fffffff
-                            request = _DynamicRequest(slot, getattr(cancel, "_strata_request_id", None), len(prompt), began)
+                            request = _DynamicRequest(slot, getattr(cancel, "_strata_request_id", None), len(prompt), began, activity)
                             clients[slot] = request
                     elif slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -2718,6 +2847,8 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings and not dynamic:
                         self._coalesce(cancel, prompt)
+                    if activity is not None:
+                        activity.bind(self, born, dynamic)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", born)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2765,6 +2896,9 @@ class StrataEngine:
                         if not (self._ctl_erred and unavailable and left >= 1 and not cancel.is_set()):
                             raise
                         refused += 1
+                        if activity is not None:
+                            with activity.lock:
+                                activity.transition("queued", time.perf_counter())
                         print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
                               f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
                         if refused > self.BGEN_REFUSALS_MAX:
@@ -2967,6 +3101,11 @@ class StrataEngine:
                     claims.discard(reserved)
                     self.slot_cv.notify_all()
             if request is not None:
+                # A background drain can outlive this pass and its HTTP request.
+                with self.slot_cv:
+                    if request.activity is not None:
+                        request.activity.dynamic = False
+                        request.activity = None
                 if not handed:
                     if phase == "slot" and not bdone_in:
                         self._release_slot_when_done(request.client, None, born, request)
@@ -3183,6 +3322,9 @@ class StrataEngine:
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
         done = False
+        activity = getattr(cancel, "_strata_activity", None)
+        if activity is not None:
+            activity.bind(self, getattr(self, "gen", None))
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -3252,6 +3394,8 @@ class StrataEngine:
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        if activity is not None:
+                            activity.progress("reading", int(f[1]), speed=self.prefill_tok_s_mean or 0.0)
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
@@ -3262,6 +3406,8 @@ class StrataEngine:
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
+                        if activity is not None:
+                            activity.progress("reading", read_to, read_to)
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("STAT "):             # Ling-3.2-Air: the lookahead hit rate, bytes per token, tok/s of the request (ling32_kind.parse_stat)
@@ -5907,12 +6053,28 @@ class Service:
                     req["output_config"] = {"effort": effort}
         return req
 
+    def _inference_sample(self) -> dict:
+        # Sample even between page visits. All curves use the same clock and request snapshot.
+        with self.status_lock:
+            activity = self._activity_locked()
+            latencies = [r["ttft_s"] for r in self.history if r.get("ttft_s") is not None]
+        decode, prefill = self._activity_rates(activity)
+        decoders = sum(r["state"] == "decoding" for r in activity)
+        latencies.sort()
+        n = len(latencies)
+        return {"sample_s": time.time(), "active_requests": decoders + sum(r["state"] == "reading" for r in activity),
+                "decode_tok_s": decode, "prefill_tok_s": prefill,
+                "stream_tok_s": decode / decoders if decoders else None,
+                "ttft_p50_s": latencies[math.ceil(n * 0.5) - 1] if n else None,
+                "ttft_p95_s": latencies[math.ceil(n * 0.95) - 1] if n else None,
+                "ttft_count": n, "tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+                "prefill_tok_s_mean": self._prefill_tok_s_mean()}
+
     def start_telemetry(self):
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+            self.telemetry = Telemetry(extra=self._inference_sample,
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -6011,6 +6173,22 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    def _activity_locked(self) -> list[dict]:
+        rows = []
+        for row in self.terminal_requests.values():
+            activity = row.get("_activity")
+            if activity is None:
+                continue
+            with activity.lock:
+                if activity.gen == getattr(activity.engine, "gen", None):
+                    rows.append(activity.view(row))
+        return rows
+
+    @staticmethod
+    def _activity_rates(activity: list[dict]) -> tuple[float, float]:
+        return (round(sum(row["tok_s"] for row in activity), 1),
+                round(sum(row["prefill_tok_s"] for row in activity), 1))
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -6020,6 +6198,14 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
+            activity = self._activity_locked()
+            running = len(self.live_reqs)
+            # A request waiting for a slot may also wait for the control lines. Add only requests
+            # already past the service queue, once per ID, instead of adding engine counters.
+            queued = s.get("queued", 0) + sum(
+                row["state"] == "queued" and self.terminal_requests[row["id"]]["admitted_at"] is not None
+                for row in activity)
+        decode_tok_s, prefill_tok_s = self._activity_rates(activity)
         info = getattr(self.engine, "info", None) or {}
         now = time.time()
         progress = getattr(self.engine, "progress", None)
@@ -6031,7 +6217,8 @@ class Service:
             state = "unloaded"
         else:
             state = "idle"
-        live = {"state": state, "queued": s.get("queued", 0), "phase": s.get("phase") if s.get("busy") else None,
+        live = {"state": state, "queued": queued, "phase": s.get("phase") if s.get("busy") else None,
+                "activity": activity, "decode_tok_s": decode_tok_s, "prefill_tok_s": prefill_tok_s,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
                 "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
@@ -6045,12 +6232,12 @@ class Service:
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
-        if getattr(self.engine, "pool", None):         # --kv-pool-tokens: cells in all, free, held by each session
-            live["kv_pool"] = self.engine.pool
+        if pool := getattr(self.engine, "pool", None):
+            live["kv_pool"] = pool
+        if windows := getattr(self.engine, "decode_windows", None):
+            live["decode_windows"] = vars(windows)
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
-            with self.status_lock:
-                running = len(self.live_reqs)
             if info.get("dynamic_kv_slots") and hasattr(self.engine, "dynamic_views"):
                 slots, logical = self.engine.dynamic_views()
                 live["logical_requests"] = logical
@@ -6697,6 +6884,16 @@ class Service:
             ka.acquire()
         gate = self.key_limits
         counted = False
+        request_id = uuid.uuid4().hex[:12]
+        activity = _RequestActivity(time.perf_counter())
+        setattr(cancel, "_strata_request_id", request_id)
+        setattr(cancel, "_strata_activity", activity)
+        with self.status_lock:
+            self.status["queued"] += 1
+            self.terminal_requests[request_id] = {"id": request_id, "state": "queued",
+                                                  "queued_at": time.time(), "admitted_at": None,
+                                                  "prompt_tokens": len(ids), "_activity": activity}
+            self._terminal_event_locked(request_id, "queued")
         try:
             if gate is not None:
                 # #5004 (the config's "api_keys"): hold this request within the limits of the key it arrived with
@@ -6708,6 +6905,12 @@ class Service:
                 counted = True
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
         finally:
+            # A key wait or parser setup may have ended before _run reached the engine queue.
+            with self.status_lock:
+                if self.terminal_requests.pop(request_id, None) is not None:
+                    self.status["queued"] -= 1
+                    outcome = "disconnect" if cancel.is_set() else "timeout" if gate and not counted else "error"
+                    self._terminal_event_locked(request_id, "disconnected" if outcome == "disconnect" else outcome, outcome)
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
             if ka is not None:
@@ -6866,14 +7069,14 @@ class Service:
         timed_out = False
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
+        activity = cancel._strata_activity
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
         # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=32) if par else self.rate
-        request_id = uuid.uuid4().hex[:12]
-        setattr(cancel, "_strata_request_id", request_id)
+        request_id = cancel._strata_request_id
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
@@ -6890,12 +7093,6 @@ class Service:
                 if row is not None:
                     row["replica"] = index
         setattr(cancel, "_strata_replica_selected", replica_selected)
-        with self.status_lock:
-            self.status["queued"] += 1
-            self.terminal_requests[request_id] = {"id": request_id, "state": "queued",
-                                                    "queued_at": time.time(), "admitted_at": None,
-                                                    "prompt_tokens": len(ids)}
-            self._terminal_event_locked(request_id, "queued")
         queued_counted = True
         try:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
@@ -6952,7 +7149,9 @@ class Service:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
-                        if par:
+                        if not par:
+                            activity.transition("reading", time.perf_counter())
+                        else:
                             if (getattr(self.engine, "info", None) or {}).get("dynamic_kv_slots"):
                                 st["request_id"] = request_id
                             self.live_reqs[id(st)] = (st, rate)
@@ -7012,6 +7211,8 @@ class Service:
                                     yield "ping", None
                                     continue
                                 n += 1
+                                if not activity.dynamic:
+                                    activity.token()
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
                                     with self.status_lock:
@@ -7365,9 +7566,10 @@ class Service:
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
-                                "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
+                                "gen": activity.gen if activity.engine is not None else getattr(self.engine, "gen", None),
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "first_engine_token_s": first_engine_token_s,
+                                **activity.timing(time.perf_counter()),
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
@@ -7384,6 +7586,8 @@ class Service:
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
+                            # Switch from live to history in one snapshot, even on a disconnect.
+                            self.terminal_requests.pop(request_id)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -8378,7 +8582,8 @@ def make_handler(svc: Service):
                     slot_by_id = {slot.get("request_id"): slot for slot in snapshot["work"]["slots"]
                                   if slot.get("request_id")}
                     with svc.status_lock:
-                        active = list(svc.terminal_requests.values())
+                        active = [{k: v for k, v in row.items() if k != "_activity"}
+                                  for row in svc.terminal_requests.values()]
                         snapshot["activity"] = {"last_seq": svc.terminal_event_seq,
                                                 "events": list(svc.terminal_events)[-32:]}
                         draining = svc.draining

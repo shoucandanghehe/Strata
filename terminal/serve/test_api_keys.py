@@ -242,7 +242,12 @@ class OverHttp(unittest.TestCase):
         self.assertTrue(self.wait_for_inflight("hermes", 1), "the first hermes request never showed in /status")
         t2 = threading.Thread(target=lambda: out.update(h2=self.chat("hermes-key")), daemon=True)
         t2.start()
-        time.sleep(0.5)                                    # the second request is waiting at the key's limit now
+        from serve.test_stream_ownership import wait_until
+        self.assertTrue(wait_until(lambda: [r["state"] for r in self.svc.metrics()["live"]["activity"]]
+                                  in (["reading", "queued"], ["decoding", "queued"])))
+        live = self.svc.metrics()["live"]
+        self.assertEqual((live["queued"], live["activity"][1]["state"]), (1, "queued"))
+        queued = live["activity"][1]
         self.assertEqual(self.status()["api_keys"]["keys"][0]["inflight"], 1,
                          "two requests of the capped key were inside at once")
         code, _, _ = self.chat("ha-key")                   # latency-sensitive client: straight in, not queued behind
@@ -251,6 +256,8 @@ class OverHttp(unittest.TestCase):
         t2.join(20)
         self.assertEqual(out["h1"][0], 200)
         self.assertEqual(out["h2"][0], 200)
+        finished = next(r for r in self.svc.metrics()["requests"] if r["id"] == queued["id"])
+        self.assertGreaterEqual(finished["ttft_s"], queued["elapsed_s"])
         self.assertNotIn("hermes-key", json.dumps(self.status()))           # /status shows names only
 
     def test_the_queue_timeout_answers_a_key_wait_like_any_other_wait(self):
@@ -268,6 +275,7 @@ class OverHttp(unittest.TestCase):
         finally:
             self.svc.queue_timeout_s = None
         self.assertEqual(self.status()["api_keys"]["keys"][0]["inflight"], 0)
+        self.assertEqual(self.svc.metrics()["live"]["activity"], [])
 
 
 if __name__ == "__main__":

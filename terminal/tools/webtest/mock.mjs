@@ -7,7 +7,7 @@
 // What the page asks and what it gets: GET /health /metrics /mcp /settings /config, POST /load /unload,
 // POST /v1/chat/completions (streamed). The reply depends on a word in the last user message:
 //   #math   inline and display formulas, a price      #svg / #html  a fenced svg / html block     #think  reasoning first
-//   #long   a slow answer (about 6 s) to interrupt    #hold  never ends until the page stops it   #tool   an MCP tool call, then text
+//   #long   a slow answer to interrupt    #hold  waits for Stop or state.held.get(text)()    #tool   an MCP tool call, then text
 //   #error  a 500                                      anything else: "Mock answer N."
 import http from "node:http";
 import fs from "node:fs";
@@ -39,7 +39,7 @@ const HTML = "A small page:\n\n```html\n<!doctype html><html><body style=\"font-
   "<p id=\"p\">Static text.</p><script>document.getElementById('p').textContent='Script ran.'</script></body></html>\n```\n";
 
 export async function startMock({ port = 0, root = WEB, loaded = true, csp = true } = {}) {
-  const state = { requests: [], aborted: 0, completed: 0, loaded, calls: [], answers: 0 };
+  const state = { requests: [], aborted: 0, completed: 0, loaded, calls: [], answers: 0, held: new Map() };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const p = url.pathname.replace(/\/+$/, "");
@@ -50,7 +50,8 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
       if (p.startsWith("/web/")) return file(res, path.join(root, p.slice(5)), root);
       if (p.startsWith("/fonts/")) return file(res, path.join(root, "fonts", p.slice(7)), root);
       if (p === "/health") return json(200, { status: "ok", max_context: 32768, model: "Mock-Model", images: true, image_generation: false, loaded: state.loaded, service: "strata" });
-      if (p === "/metrics") return json(200, metrics(state));
+      if (p === "/metrics") return json(200, { ...metrics(state), ...state.metrics });
+      if (p === "/api/expert-heat") return json(200, { configured: true, every_min: 10, saved_at: null }); // before the first profile save
       if (p === "/mcp") return json(200, { servers: [], tools: 0 });
       if (p === "/settings") return json(200, { shared: false, defaults: null });
       return json(404, { error: { message: "not found" } });
@@ -80,7 +81,16 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
     } else if (text.includes("#math")) await say(MATH, 4);
     else if (text.includes("#svg")) await say(SVG, 2);
     else if (text.includes("#html")) await say(HTML, 2);
-    else if (text.includes("#hold")) { await say("Working on it", 20); while (!closed) await sleep(50); return; }
+    else if (text.includes("#hold")) {
+      await new Promise((resolve) => {
+        state.held.set(text, resolve);
+        res.once("close", resolve);
+        send({ choices: [{ delta: { content: "Working on it" } }] });
+      });
+      state.held.delete(text);
+      if (closed) return;
+      await say(" — done.");
+    }
     else if (text.includes("#long")) { await say("This is a long answer that goes on for a while so that it can be interrupted. ".repeat(3), 40, 4); }
     else if (text.includes("#tool")) {
       await say("Let me look that up. ", 5);

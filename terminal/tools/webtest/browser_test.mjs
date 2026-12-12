@@ -165,6 +165,7 @@ test("preview: from a streamed answer, only once the block is complete", async (
 
 // ------------------------------------------------------------------------------------------------ math (#2972, #2974)
 test("math: off by default, drawn when switched on, source kept", async ({ browser, mock }) => {
+  mock.state.calls.length = 0;
   const page = await openPage(browser, mock);
   await say(page, "#math please");
   await idle(page);
@@ -172,11 +173,13 @@ test("math: off by default, drawn when switched on, source kept", async ({ brows
   await page.evaluate(() => { settings.math = true; renderChat(); });
   await page.waitForSelector(".katex");
   assert.equal(await page.$$eval(".katex", (e) => e.length), 3, "the inline, the display and the blocked-command formula");
-  const requestText = await page.evaluate(() => JSON.stringify(apiMessages()));
-  assert.ok(requestText.includes("\\\\pi r^2") && requestText.includes("\\\\frac{n(n+1)}{2}"), "the request keeps the source");
   assert.equal(await page.$$eval("#chat a[href], #chat .chat-math img", (e) => e.length), 0, "no link or picture from a formula");
   assert.deepEqual(exfil(mock), []);
-  assert.equal(await page.evaluate(() => messages.at(-1).text.includes("$\\pi r^2$")), true);
+  assert.equal(await page.evaluate(() => chat.messages.at(-1).text.includes("$\\pi r^2$")), true);
+  await say(page, "What was the equation?");
+  await idle(page);
+  const previousAnswer = mock.state.requests.at(-1).messages[1].content;
+  assert.ok(previousAnswer.includes("\\pi r^2") && previousAnswer.includes("\\frac{n(n+1)}{2}"), "the request keeps the source");
   await page.close();
 });
 
@@ -219,7 +222,7 @@ test("load/unload: not while an answer is being written", async ({ browser, mock
   const page = await openPage(browser, mock);
   await waitBtn(page, "Unload");
   await say(page, "#hold please");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   assert.equal(await page.$eval("#unload-btn", (b) => b.disabled), true);
   assert.match(await page.$eval("#unload-btn", (b) => b.title), /Stop the reply/);
   await page.click("#stop-btn");
@@ -255,7 +258,7 @@ test("load/unload: the header fits a phone", async ({ browser, mock }) => {
 
 // ------------------------------------------------------------------------------------------------ chat history (#1787, #2615, #3823, #4004)
 const on = (extra = {}) => ({ sampling: { chatList: true, chatEdit: true, ...extra } });
-const texts = (page) => page.evaluate(() => messages.map((m) => m.role[0] + ":" + (m.text || "")));
+const texts = (page) => page.evaluate(() => chat.messages.map((m) => m.role[0] + ":" + (m.text || "")));
 const sidebarTitles = (page) => page.$$eval(".chat-item__title", (e) => e.map((x) => x.textContent));
 const ask = async (page, text) => { await say(page, text); await idle(page); await sleep(80); };
 const requestTexts = (mock, n = -1) => mock.state.requests.at(n).messages.map((m) => m.role[0] + ":" + (typeof m.content === "string" ? m.content : m.content[0].text));
@@ -283,7 +286,7 @@ htest("history: everything is off by default - the page is the page it was", asy
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("strata.chat")).length), 2, "one chat in localStorage, as before");
   // Enter while an answer is being written does nothing
   await say(page, "#hold one");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   await page.type("#input", "second");
   await page.keyboard.press("Enter");
   await sleep(300);
@@ -458,7 +461,7 @@ htest("edit answer: the text is saved, thinking and tools go, later messages are
   await page.click("[data-edit-save]");
   assert.deepEqual(await texts(page), ["u:#think q1", "a:The corrected answer"]);
   assert.equal(mock.state.requests.length, before, "no request");
-  assert.equal(await page.evaluate(() => messages[1].reasoning), undefined, "the old thinking is gone");
+  assert.equal(await page.evaluate(() => chat.messages[1].reasoning), undefined, "the old thinking is gone");
   assert.equal(await page.$eval("#history-undo span", (e) => e.textContent), "Answer edited, 2 messages hidden");
   await ask(page, "q3");
   assert.deepEqual(requestTexts(mock), ["u:#think q1", "a:The corrected answer", "u:q3"], "the corrected text is what the model reads");
@@ -469,7 +472,7 @@ htest("history: the buttons wait while an answer is written, and while something
   const page = await openPage(browser, mock, { seed: on() });
   await ask(page, "q1");
   await say(page, "#hold q2");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   assert.equal(await page.$$eval(".history-actions button:not([disabled])", (e) => e.length), 0);
   assert.equal(await page.$eval("#s-list", (e) => e.disabled), true, "the list switch waits too");
   await page.click("#stop-btn");
@@ -502,13 +505,13 @@ htest("while answering - send after: the message waits and goes when the answer 
   reset(mock);
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await say(page, "#long first");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   assert.equal(await page.$eval("#send-btn", (b) => b.disabled), false);
   assert.match(await page.$eval("#composer-hint", (e) => e.textContent), /sends when the answer is done/);
   await say(page, "second");
   assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /Sends when this answer is done: “second”/);
   assert.equal(await page.$eval("#input", (e) => e.value), "", "the box is empty: the message is parked");
-  await page.waitForFunction(() => messages.length === 4 && busy === null, { timeout: 20000 });
+  await page.waitForFunction(() => chat.messages.length === 4 && chat.busy === null, { timeout: 20000 });
   assert.equal(await page.$("#pending"), null);
   assert.equal(mock.state.requests.length, 2);
   assert.deepEqual(requestTexts(mock).map((t) => t.slice(0, 10)), ["u:#long fi", "a:This is ", "u:second"], "the first answer is whole, then the second question");
@@ -520,15 +523,15 @@ htest("while answering - interrupt: the answer stops where it is and the message
   reset(mock);
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "interject" }) });
   await say(page, "#long first");
-  await page.waitForFunction(() => busy && busy.msg.text.length > 12);
+  await page.waitForFunction(() => chat.busy?.msg.text.length > 12);
   await say(page, "actually, second");
-  await page.waitForFunction(() => messages.length === 4 && busy === null, { timeout: 20000 });
+  await page.waitForFunction(() => chat.messages.length === 4 && chat.busy === null, { timeout: 20000 });
   assert.equal(mock.state.aborted, 1, "the first stream was cut");
-  const got = await page.evaluate(() => messages.map((m) => ({ r: m.role, t: m.text, i: !!m.interrupted, meta: m.meta })));
+  const got = await page.evaluate(() => chat.messages.map((m) => ({ r: m.role, t: m.text, i: !!m.interrupted, meta: m.meta })));
   assert.equal(got[1].i, true); assert.ok(got[1].t.length > 12 && got[1].t.length < 200, "what was written stays: " + got[1].t.length);
   assert.match(got[1].meta, /nterrupted/);
   assert.deepEqual(requestTexts(mock).map((t) => t.slice(0, 10)), ["u:#long fi", "a:This is ", "u:actually"], "the partial answer and the new message go to the model, in that order");
-  assert.equal(requestTexts(mock)[1], "a:" + got[1].t.trim() || true);
+  assert.equal(requestTexts(mock)[1], "a:" + got[1].t);
   assert.equal(await page.$("#pending"), null);
   assert.equal(await page.$eval(".st-msg--assistant .meta-text", (e) => /nterrupted/.test(e.textContent)), true);
   await page.close();
@@ -539,12 +542,12 @@ htest("while answering - interrupt waits for a running tool, then stops", async 
   // the mock engine here has an MCP server for the page to offer
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "interject" }) });
   await say(page, "#tool find it");
-  await page.waitForFunction(() => busy && (busy.msg.tools || []).some((t) => t.state === "running"));
+  await page.waitForFunction(() => chat.busy?.msg.tools?.some((t) => t.state === "running"));
   await say(page, "never mind, second");
   assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /Waiting for the tool to finish, then sending: “never mind, second”/);
-  assert.equal(await page.evaluate(() => busy.cut), false, "the tool is not killed");
-  await page.waitForFunction(() => messages.length === 4 && busy === null, { timeout: 20000 });
-  const tool = await page.evaluate(() => messages[1].tools[0]);
+  assert.equal(await page.evaluate(() => chat.busy.cut), false, "the tool is not killed");
+  await page.waitForFunction(() => chat.messages.length === 4 && chat.busy === null, { timeout: 20000 });
+  const tool = await page.evaluate(() => chat.messages[1].tools[0]);
   assert.equal(tool.state, "done"); assert.equal(tool.result, "The file says hello.", "the tool finished and its result is kept");
   assert.equal(mock.state.aborted, 1);
   assert.equal(requestTexts(mock).at(-1), "u:never mind, second");
@@ -555,7 +558,7 @@ htest("while answering - a waiting message can be taken back, or sent now", asyn
   reset(mock);
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await say(page, "#hold one");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   await say(page, "later");
   await page.click("[data-pending-back]");
   assert.equal(await page.$eval("#input", (e) => e.value), "later", "back in the box");
@@ -563,7 +566,7 @@ htest("while answering - a waiting message can be taken back, or sent now", asyn
   await page.$eval("#input", (e) => { e.value = ""; });
   await say(page, "now");
   await page.click("[data-pending-now]");                  // queue -> interrupt
-  await page.waitForFunction(() => messages.length === 4 && busy === null || (busy && busy.msg.text === "Working on it" && messages.length === 4), { timeout: 20000 });
+  await page.waitForFunction(() => chat.messages.length === 4 && (!chat.busy || chat.busy.msg.text === "Working on it"), { timeout: 20000 });
   assert.equal(requestTexts(mock).at(-1), "u:now");
   await page.click("#stop-btn").catch(() => {});
   await page.close();
@@ -573,7 +576,7 @@ htest("while answering - Stop keeps a waiting message for you to decide", async 
   reset(mock);
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await say(page, "#hold one");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   await say(page, "later");
   await page.click("#stop-btn");
   await idle(page);
@@ -582,7 +585,7 @@ htest("while answering - Stop keeps a waiting message for you to decide", async 
   assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /Not sent yet: “later”/);
   await page.click("[data-pending-now]");
   await idle(page);
-  await page.waitForFunction(() => messages.length === 4);
+  await page.waitForFunction(() => chat.messages.length === 4);
   assert.equal(requestTexts(mock).at(-1), "u:later");
   await page.close();
 });
@@ -591,13 +594,102 @@ htest("history: another chat or New chat does not lose a waiting message", async
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await ask(page, "first chat");
   await say(page, "#hold running");
-  await page.waitForFunction(() => busy !== null);
+  await page.waitForFunction(() => chat.busy !== null);
   await say(page, "parked");
   await page.click("#stop-btn");
   await idle(page);
   await page.click("#sidebar-new");
-  assert.equal(await page.$eval("#input", (e) => e.value), "parked", "back in the box");
+  assert.equal(await page.$eval("#input", (e) => e.value), "", "not in the new chat");
   assert.equal(await page.$("#pending"), null);
+  await page.click('.chat-item__title[title="first chat"]');
+  assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /Not sent yet: “parked”/);
+  await page.click("[data-pending-back]");
+  assert.equal(await page.$eval("#input", (e) => e.value), "parked");
+  await page.close();
+});
+
+htest("history: parallel chats keep their own drafts, files, queued turns and Stop", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
+  const a = '.chat-item__title[title="#hold A"]', b = '.chat-item__title[title="#hold B"]';
+  await say(page, "#hold A");
+  await page.waitForFunction(() => document.querySelector(".st-msg--assistant .st-bubble")?.textContent === "Working on it");
+  await say(page, "after A");
+  await page.type("#input", "draft A");
+  // Start a real FileReader and switch chats in the same turn, before onload is delivered.
+  await page.evaluate(() => {
+    const files = new DataTransfer();
+    files.items.add(new File(["A only"], "a.txt", { type: "text/plain" }));
+    document.querySelector("#composer").dispatchEvent(new DragEvent("drop", { dataTransfer: files }));
+    document.querySelector("#sidebar-new").click();
+  });
+  assert.equal(await page.$eval("#input", (e) => e.value), "");
+  assert.equal(await page.$("#pending"), null);
+  assert.equal(await page.$eval("#stop-btn", (e) => e.hidden), true);
+  assert.equal(await page.$eval("#unload-btn", (e) => e.disabled), true, "the model is busy even in an idle chat");
+  assert.equal(await page.$eval("#s-list", (e) => e.disabled), true);
+  assert.equal(await page.$eval(".chat-item:not(.on) [data-delete]", (e) => e.disabled), true);
+  assert.match(await page.$eval(`${a} .chat-item__status`, (e) => e.textContent), /Still writing.*1 queued/);
+
+  await say(page, "#hold B");
+  await page.waitForFunction(() => document.querySelector(".st-msg--assistant .st-bubble")?.textContent === "Working on it");
+  assert.deepEqual(requestTexts(mock), ["u:#hold B"]);
+  await say(page, "after B");
+  await page.type("#input", "draft B");
+  await page.click(a);
+  assert.equal(await page.$eval("#input", (e) => e.value), "draft A");
+  await page.waitForSelector("#attachments .chip");
+  assert.match(await page.$eval("#attachments", (e) => e.textContent), /a\.txt/);
+  assert.match(await page.$eval("#pending", (e) => e.textContent), /after A/);
+  assert.equal(await page.$eval(".st-msg--assistant .st-bubble", (e) => e.textContent), "Working on it");
+  assert.equal(await page.$eval("#stop-btn", (e) => e.hidden), false);
+
+  await page.click(b);
+  mock.state.held.get("#hold A")();
+  await page.waitForFunction(() => !document.querySelector('.chat-item__title[title="#hold A"] .chat-item__status'));
+  assert.deepEqual(requestTexts(mock), ["u:#hold A", "a:Working on it — done.", "u:after A"]);
+  assert.equal(await page.$eval("#input", (e) => e.value), "draft B");
+  assert.equal(await page.$("#attachments .chip"), null);
+  assert.match(await page.$eval("#pending", (e) => e.textContent), /after B/);
+  assert.equal(await page.$eval(".st-msg--assistant .st-bubble", (e) => e.textContent), "Working on it");
+  await page.click("#stop-btn");
+  await idle(page);
+  assert.match(await page.$eval("#pending", (e) => e.textContent), /Not sent yet: “after B”/);
+  assert.equal(mock.state.requests.length, 3);
+  await page.reload({ waitUntil: "networkidle0" });
+  assert.deepEqual(await texts(page), ["u:#hold B", "a:Working on it"]);
+  assert.match(await page.$eval(".meta-text", (e) => e.textContent), /Stopped/);
+  await page.click(a);
+  assert.deepEqual(await texts(page), ["u:#hold A", "a:Working on it — done.", "u:after A", "a:Mock answer 3."]);
+  assert.equal(await page.$eval("#input", (e) => e.value), "");
+  assert.deepEqual(page.errors, []);
+  await page.close();
+});
+
+htest("history: Stop targets the selected stream and a background failure stays in its chat", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
+  await say(page, "#hold background");
+  await page.waitForFunction(() => chat.busy?.msg.text === "Working on it");
+  await say(page, "#error next");
+  await page.click("#sidebar-new");
+  await openSettings(page);
+  await page.click('#s-busy [data-v="wait"]');
+  await page.click("#s-apply");
+  await page.waitForSelector('#drawer[data-open="false"]');
+  await say(page, "#hold foreground");
+  await page.waitForFunction(() => chat.busy?.msg.text === "Working on it");
+  assert.equal(await page.$eval("#send-btn", (e) => e.disabled), true);
+  await page.click("#stop-btn");
+  await idle(page);
+  assert.equal(await page.$eval("#unload-btn", (e) => e.disabled), true);
+  mock.state.held.get("#hold background")();
+  await page.waitForFunction(() => !document.querySelector(".chat-item__status"));
+  assert.deepEqual(requestTexts(mock), ["u:#hold background", "a:Working on it — done.", "u:#error next"]);
+  assert.equal(await page.$eval("#unload-btn", (e) => e.disabled), false);
+  assert.equal(await page.$(".msg-error"), null);
+  await page.reload({ waitUntil: "networkidle0" });
+  assert.deepEqual(await texts(page), ["u:#hold foreground", "a:Working on it"]);
+  await page.click('.chat-item__title[title="#hold background"]');
+  assert.match(await page.$eval(".msg-error", (e) => e.textContent), /failed on purpose/);
   await page.close();
 });
 
@@ -689,6 +781,46 @@ htest("ime: the key that commits or cancels a conversion does not send, end a re
   assert.equal(await page.$(".history-editor"), null);
   assert.deepEqual(page.errors, []);
   await page.close();
+});
+
+test("monitor: follow a request through preemption while a newer prompt is reading", async ({ browser, mock }) => {
+  const timeline = [{ state: "queued", at_s: 0 }, { state: "reading", at_s: 1 }, { state: "decoding", at_s: 3 }];
+  const a = { id: "alpha", state: "decoding", prompt_tokens: 400, reused: 300, generated: 35, tok_s: 35,
+    ttft_s: 3, elapsed_s: 4, timeline };
+  const b = { id: "beta", state: "reading", prompt_tokens: 800, reused: 100, position: 150, prefill_tok_s: 500,
+    elapsed_s: 2, timeline: timeline.slice(0, 2) };
+  const live = { state: "reading", activity: [a, b], decode_tok_s: 35, prefill_tok_s: 500, batch_rows: 16,
+    kv_pool: { cells: 800, shared: 200, private: 350, free: 150 },
+    decode_windows: { windows: 10, request_steps: 20, rows: 30, last_requests: 1, last_rows: 4,
+      df2_steps: 4, df2_offered: 8, df2_accepted: 6 } };
+  mock.state.metrics = { live, history: { sample_s: [100, 101], active_requests: [1, 2], decode_tok_s: [20, 35],
+    prefill_tok_s: [0, 500], stream_tok_s: [20, 35], ttft_p50_s: [1, 2], ttft_p95_s: [3, 4], ttft_count: [7, 8] } };
+  const page = await openPage(browser, mock, { hash: "#monitor" });
+  const text = selector => page.$eval(selector, e => e.innerText);
+  try {
+    assert.equal(await text("#trend-decode_tok_s"), "35.0");
+    assert.equal(await text("#trend-prefill_tok_s"), "500");
+    assert.match(await text("#pool-counts"), /Retained\s*100/);
+    assert.match(await text("#window-data"), /75\.0%/);
+    assert.match(await text("#window-data"), /1\.50 tokens/);
+    await page.focus("#trends");
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await text("#trend-decode_tok_s"), "20.0");
+    assert.equal(await text("#trend-active_requests"), "1");
+    assert.equal(await text("#trend-ttft_p95_s"), "3.00");
+    await page.keyboard.press("Escape");
+    await page.click('[data-request="alpha"]');
+    live.activity = [b, { ...a, elapsed_s: 8, timeline: [...timeline, { state: "parked", at_s: 4 }, { state: "decoding", at_s: 6 }] }];
+    await page.waitForFunction(() => document.querySelector("#request-phases").innerText.includes("Resumed"));
+    assert.match(await text("#request-phases"), /Parked 2\.00 s/);
+    assert.equal(await text("#ctx-leg-cached"), "300");
+    assert.equal(await text("#ctx-leg-answer"), "35");
+    assert.deepEqual(page.errors, []);
+  } finally {
+    delete mock.state.metrics;
+    await page.close();
+  }
 });
 
 const mock = await startMock();

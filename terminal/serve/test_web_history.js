@@ -47,6 +47,16 @@ const cases = {
     assert.equal(clean[1].text, "a1", "the text stays");
     assert.deepEqual(convo()[0].files, [{kind: "file", name: "n.txt", text: "notes"}], "a copy: the screen keeps its contents");
   },
+  saved_chats_keep_branch_and_history_but_no_live_request_or_draft() {
+    const parent = {id: "origin", title: "First"};
+    const c = {...H.newChat(1, 0.5), parent, messages: convo(), draft: "not sent", attachments: [{text: "private"}],
+               busy: {controller: new AbortController()}, pending: {text: "next"}, whileBusy: "queue"};
+    const clean = H.cleanChat(c);
+    assert.deepEqual(Object.keys(clean).sort(), ["id", "messages", "parent", "time", "title"]);
+    assert.deepEqual(clean.parent, parent);
+    assert.deepEqual(clean.messages[0].files, [{name: "n.txt"}]);
+    assert.equal(clean.messages[1].tools[0].result, "secret result");
+  },
   clean_keeps_a_thumbnail_next_to_the_name() {
     const withThumb = convo();
     withThumb[0].images[0].thumb = "data:image/jpeg;base64,Kw==";
@@ -202,6 +212,7 @@ function makeIdb(hooks = {}, seed = {}) {
     current = t;
     queueMicrotask(() => {
       if (hooks.quota || hooks.abort) { t.error = {name: hooks.quota ? "QuotaExceededError" : hooks.abort}; t.onabort && t.onabort(); }
+      else if (hooks.holdCommit) hooks.holdCommit(() => t.oncomplete());
       else if (t.oncomplete) t.oncomplete();
     });
     return t;
@@ -218,7 +229,6 @@ function makeIdb(hooks = {}, seed = {}) {
     return r;
   }, records: data, calls};
 }
-const wait = () => new Promise((r) => setTimeout(r, 10));
 const mk = (hooks, seed) => {
   const idb = makeIdb(hooks, seed), problems = [];
   return {idb, problems, store: createChatStore({indexedDB: idb, onProblem: (k) => problems.push(k)})};
@@ -233,12 +243,24 @@ Object.assign(cases, {
     assert.deepEqual((await a.store.all()).map((c) => c.id).sort(), ["c0", "c1"], "the result is read from the request");
     assert.deepEqual(a.problems, []);
   },
+  async store_put_waits_for_the_transaction_before_reporting_completion() {
+    let commit, saved = false;
+    const a = mk({holdCommit: finish => { commit = finish; }});
+    await a.store.start();
+    const write = a.store.put(chat("stopped")).then(() => { saved = true; });
+    await Promise.resolve();
+    assert.ok(a.idb.records.stopped);
+    assert.equal(saved, false, "a successful put can still be rolled back on reload");
+    commit();
+    await write;
+    assert.equal(saved, true);
+  },
   async store_put_and_remove_touch_one_record() {
     const a = mk({}, {c0: chat("c0")});
     await a.store.start();
-    a.store.put(chat("c1", {title: "renamed"})); await wait();
+    await a.store.put(chat("c1", {title: "renamed"}));
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
-    a.store.remove("c0"); await wait();
+    await a.store.remove("c0");
     assert.ok(!("c0" in a.idb.records));
   },
   async store_private_mode_is_memory_only_and_says_so_once() {
@@ -264,14 +286,14 @@ Object.assign(cases, {
   async store_full_storage_warns_once_with_its_own_message() {
     const a = mk({quota: true});
     await a.store.start();
-    a.store.put(chat("big")); await wait();
-    a.store.put(chat("big2")); await wait();
+    await a.store.put(chat("big"));
+    await a.store.put(chat("big2"));
     assert.deepEqual(a.problems, ["quota"], "one warning, the quota one");
   },
   async store_another_failure_is_not_called_quota() {
     const a = mk({abort: "DataError"});
     await a.store.start();
-    a.store.put(chat("bad")); await wait();
+    await a.store.put(chat("bad"));
     assert.deepEqual(a.problems, ["failed"]);
   },
   async store_a_read_that_aborts_answers_empty() {
@@ -352,7 +374,7 @@ Object.assign(cases, {
     assert.ok(long.content.includes("THE END") && long.content.includes("…"), "a long thinking keeps its end");
     assert.ok(long.content.length < H.FINISH_CHARS + 400, "and no more than FINISH_CHARS of it");
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
-    assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) busy\.controller\.abort\(\); \};/, "Stop only aborts: no request of its own");
+    assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ chat\.busy\?\.controller\.abort\(\); \};/, "Stop only aborts the selected chat: no request of its own");
     assert.match(app, /reasoning_effort: finishing \? "none" : settings\.thinking/, "the finishing request has thinking off");
   },
   the_composer_attaches_first_and_adds_the_preview_later() {

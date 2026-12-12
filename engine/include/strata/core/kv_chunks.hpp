@@ -89,6 +89,8 @@ public:
     int64_t logical(Lane lane) const { return (int64_t) lanes_[(size_t) lane]->table.size(); }
     const int32_t* table(Lane lane) const { return lanes_[(size_t) lane]->table.data(); }
     int64_t free_chunks() const;
+    // Count each physical chunk once, including references held by cache images and detached requests.
+    int64_t shared_chunks() const;
     int64_t n_chunks() const;
     int32_t trash() const { return (int32_t) n_chunks(); }
     uint64_t version() const;

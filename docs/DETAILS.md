@@ -1000,6 +1000,8 @@ switch below is **off by default**; with all of them off the page behaves as it 
   days as headings. The chats live in this browser's IndexedDB; a picture or file is kept by name only. Nothing goes to the server.
   In a private window, or when the browser's storage is full, the list stays in memory and the page says so once. Turning it on
   keeps the chat on the screen as the first one in the list; turning it off keeps that chat as the single chat.
+  Open another chat or start a new one while an answer is coming in. Each chat keeps its own reply, draft and waiting
+  message. **Stop** acts on the open chat. Keep the page open for replies to continue in the background.
 - **Edit and rewind messages.** Under each message: **Regenerate** (a new answer to the same question), **Edit answer** (correct its
   text; the old thinking and tool calls go and no request is sent) and **Rewind to here**. Rewind asks what you want. On your
   message, **Edit and send again here** hides it and the messages after it and puts it in the box; on an answer, **Continue from
@@ -1009,7 +1011,7 @@ switch below is **off by default**; with all of them off the page behaves as it 
   that was only kept by name is not sent again: the page asks you to attach it again.
 - **When you send while it is answering.** *Wait* (the default): Send is off until the answer is done. *Send after*: your message
   waits and goes when the answer is done. *Interrupt*: the answer stops where it is, what was written stays and is marked
-  interrupted, and your message goes at once; a tool that is running finishes first. Only one message waits, and **Take back**
+  interrupted, and your message goes at once; a tool that is running finishes first. One message per chat can wait. **Take back**
   returns it to the box. Stop keeps a waiting message for you to send yourself.
 
 An answer's ` ```svg ` or ` ```html ` block gets a **Preview** button. The code is drawn in a frame that is cut off from the page:
@@ -1021,6 +1023,12 @@ until you close the preview. It can still use your CPU, and it is code the model
 
 **Load / Unload** in the header loads the model or frees the GPU (`POST /load`, `POST /unload`). It asks before unloading and is off
 while an answer is being written or an image is made.
+
+**Monitor** shows the total decode rate, the mean per decoding stream and the combined rate of readers processing new prompt
+tokens. Move across a chart or focus the charts and use the arrow keys to compare the same instant. The first-token times
+(TTFT) include queueing. P50 and P95 use the recorded first tokens among the last 500 finished requests.
+Choose a live request ID or a recent request's time to see its phases, including pauses and resumes.
+See [batching](BATCHING.md#let-the-batch-grow-with-the-requests-experimental) for the KV pool and draft counters.
 
 **Language.** About > Settings lists the page's languages: English (the default), German, Spanish, Japanese, Korean, Portuguese,
 Russian and Chinese. The Chat view, its settings and the header are translated; Monitor, Images and About are still English. A

@@ -6,7 +6,7 @@
 // clearing it (and an Undo). Nothing here goes to the server.
 //
 // This file is loaded before app.js and uses its globals when its functions run: $, esc, icon, node, toast, store, settings,
-// messages, attachments, busy, pending, setBusy, renderChat, renderAttachments, autosize, generateReply, releasePending.
+// chat, setBusy, renderChat, renderAttachments, autosize, generateReply.
 // app.js calls initChats() once, from start().
 "use strict";
 
@@ -21,7 +21,7 @@ const node = (tag, cls, text) => {
 
 // ------------------------------------------------------------------ state
 let listOn = false;                  // the saved-chats list is on
-let chats = [], chat = null, chatId = "";
+let chats = [];
 let sidebarQuery = "", sidebarOpen = true;
 let undoState = null;                // one change, in memory until a new question, another chat or a reload
 let panel = null;                    // the open "Rewind to here" panel or answer editor: {kind, index, el}
@@ -34,16 +34,15 @@ const chatStore = StrataChatStore.createChatStore({
   },
 });
 
-// the open chat's messages are the page's `messages`; with the list on they are also the chat's, the same array
-function setMessages(next) {
-  messages = next;
-  if (chat) chat.messages = next;
+// The stream keeps its own chat object even when another chat takes over the screen.
+function chatSession(record = H.newChat()) {
+  return {...record, draft: "", attachments: [], pending: null, busy: null, whileBusy: settings.whileBusy};
 }
-function saveChat() {
-  if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
-  chat.time = Date.now();
-  chatStore.put(H.cleanChat(chat));
-  renderSidebar();
+function chatsBusy() { return listOn ? chats.some((c) => c.busy) : !!chat.busy; }
+function saveChat(c = chat) {
+  if (!listOn) { store.set("chat", H.cleanMessages(c.messages)); return; }   // off: one chat, as before
+  c.time = Date.now();
+  return chatStore.put(H.cleanChat(c));
 }
 function stillWriting() { toast("warn", tr("busy.stillWriting", "Still writing"), tr("busy.stopFirst", "Stop the answer first.")); }
 
@@ -53,32 +52,28 @@ function stillWriting() { toast("warn", tr("busy.stillWriting", "Still writing")
 // store is empty.
 async function openChats(fromScreen) {
   await chatStore.start();
-  chats = await chatStore.all();
-  if (!chats.length) {
-    const old = fromScreen ? messages : store.get("chat", []);
-    if (old.length) {
-      const c = {...H.newChat(), messages: old, time: old[old.length - 1].time || Date.now()};
-      chats = [c];
-      chatStore.put(H.cleanChat(c));                    // the migrated chat is a record like the others
+  chats = (await chatStore.all()).map(chatSession);
+  if (!chats.length || (fromScreen && (chat.messages.length || $("input").value || chat.attachments.length))) {
+    chats.push(chat);
+    if (chat.messages.length) {
+      chat.time = chat.messages.at(-1).time || Date.now();
+      if (!fromScreen) chatStore.put(H.cleanChat(chat));
     }
+  } else {
+    const id = store.get("chatId", "");
+    chat = chats.find((c) => c.id === id) || chats[0];
   }
-  chat = chats.find((c) => c.id === store.get("chatId", "")) || chats[0] || H.newChat();
-  if (!chats.includes(chat)) chats.push(chat);
-  chatId = chat.id;
-  setMessages(chat.messages);
 }
 async function setChatList(on, fromScreen) {
+  if (on && !chats.length) await openChats(fromScreen);
+  else if (on && !chats.includes(chat)) chats.push(chat); // New chat was used while the list was off
   listOn = on;
   $("sidebar").hidden = !on;
   $("new-btn").hidden = on;                              // the list has its own New chat
-  if (!on) {                                             // off writes the single chat, so a reload shows the chat you were in
-    if (chat) messages = chat.messages;
-    chat = null;
-    store.set("chat", H.cleanMessages(messages));
-    renderChat();
-    return;
-  }
-  await openChats(fromScreen);
+  if (on) {
+    store.set("chatId", chat.id);
+    if (fromScreen) chatStore.put(H.cleanChat(chat));
+  } else store.set("chat", H.cleanMessages(chat.messages));
   renderChat();
 }
 
@@ -88,20 +83,27 @@ function groupName(key) {
 }
 function chatItem(c) {
   const t = H.chatTitle(c, untitled());
-  const row = node("div", `chat-item${c.id === chatId ? " on" : ""}`);
+  const row = node("div", `chat-item${c === chat ? " on" : ""}`);
   row.dataset.id = c.id;
   row.innerHTML = `<button class="chat-item__title" data-open-chat title="${esc(t)}">${esc(t)}</button>` +
     `<span class="chat-item__actions">` +
     `<button class="st-btn st-btn--icon" data-rename aria-label="${esc(tr("sidebar.rename", "Rename this chat"))}" title="${esc(tr("sidebar.renameShort", "Rename"))}">${icon("edit")}</button>` +
-    `<button class="st-btn st-btn--icon" data-delete aria-label="${esc(tr("sidebar.delete", "Delete this chat"))}" title="${esc(tr("sidebar.deleteShort", "Delete"))}">${icon("trash")}</button>` +
+    `<button class="st-btn st-btn--icon" data-delete${c.busy ? " disabled" : ""} aria-label="${esc(tr("sidebar.delete", "Delete this chat"))}" title="${esc(tr("sidebar.deleteShort", "Delete"))}">${icon("trash")}</button>` +
     `</span>`;
+  if (c.busy || c.pending) {
+    const status = [];
+    if (c.busy) status.push(tr("busy.stillWriting", "Still writing"));
+    if (c.pending) status.push(c.busy ? tr("pill.queued", "{n} queued", {n: 1}) : tr("hist.pendingFirst", "A message is waiting"));
+    row.querySelector(".chat-item__title").appendChild(node("span", "chat-item__status", status.join(" · ")));
+  }
   return row;
 }
 function renderSidebar() {
   if (!listOn) return;
   // the search reads every chat's message text, so the whole store is in memory after the first load
-  const list = H.filterChats(chats, sidebarQuery, untitled());
   const box = $("sidebar-list");
+  if (box.querySelector(".chat-item__input")) return;   // a background reply must not dismiss a rename
+  const list = H.filterChats(chats, sidebarQuery, untitled());
   box.innerHTML = "";
   if (!list.length) {
     box.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
@@ -117,28 +119,32 @@ function renderSidebar() {
 }
 
 function showChat(c) {
+  closePanel();
   clearUndo();
-  chat = c; chatId = c.id; messages = c.messages;
-  store.set("chatId", chatId);
-  chatStore.put(H.cleanChat(chat));       // renderChat renders the list, so the write here does not render it again
+  clearToolMedia();
+  chat.draft = $("input").value;
+  chat = c;
+  store.set("chatId", chat.id);
+  $("input").value = chat.draft;
+  autosize();
+  renderAttachments();
   renderChat();
+  setBusy();
+}
+function addChat(record) {
+  const c = chatSession(record);
+  chats.push(c);
+  chatStore.put(H.cleanChat(c));
+  showChat(c);
 }
 function openChat(id) {
-  if (busy) { stillWriting(); return; }
   const c = chats.find((x) => x.id === id);
-  if (!c || c === chat) return;
-  releasePending();
-  closePanel();
-  showChat(c);
+  if (listOn && c && c !== chat) showChat(c);
 }
 function startChat() {
-  if (busy) { stillWriting(); return; }
-  if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
-  releasePending();
-  closePanel();
-  const prev = chatId, c = H.newChat();
-  chats.push(c);
-  showChat(c);
+  if (!chat.messages.length && !chat.parent && !$("input").value && !chat.attachments.length) { $("input").focus(); return; }
+  const prev = chat.id;
+  addChat();
   $("input").focus();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.newToastText", "The one you were in is in the list on the left."), 6000,
         {label: tr("undo", "Undo"), run: () => openChat(prev)});
@@ -146,34 +152,30 @@ function startChat() {
 // bring a saved chat back: a file the composer's save wrote (or any .md in that shape) becomes a chat in the list
 function importChats(files) {
   for (const file of files || []) {
-    if (busy) { stillWriting(); return; }
     file.text().then((text) => {
+      if (!listOn) return;
       const c = H.parseChatMarkdown(text);
       if (!c) { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), tr("sidebar.importFailedText", "This file has no chat turns in it. Choose a file saved with “Save this chat as Markdown”."), 6000); return; }
       c.title = file.name.replace(/\.(md|markdown|txt)$/i, "");
-      chats.push(c);
-      showChat(c);
+      addChat(c);
       toast("info", tr("sidebar.imported", "Chat brought back"), file.name, 6000);
     }, () => toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), file.name, 6000));
   }
 }
 function deleteChat(c) {
-  if (busy && c.id === chatId) { stillWriting(); return; }
-  const i = chats.indexOf(c), wasOpen = c.id === chatId;
+  if (c.busy) { stillWriting(); return; }
+  const i = chats.indexOf(c), wasOpen = c === chat;
   if (i < 0) return;                                // the list only ever passes a chat it holds
   chats.splice(i, 1);
   chatStore.remove(c.id);                           // the record; the Undo puts it back
   if (wasOpen) {
-    releasePending();
-    closePanel();
-    const next = chats[0] || H.newChat();
-    if (!chats.includes(next)) chats.push(next);
-    showChat(next);
+    if (chats.length) showChat(chats[0]); else addChat();
   } else renderSidebar();
   toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
     if (chats.includes(c)) return;                  // already put back
     chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
-    if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
+    chatStore.put(H.cleanChat(c));
+    if (wasOpen && listOn) showChat(c); else renderSidebar();
   }});
 }
 // rename: the row turns into a field; Enter or a click outside keeps the name, Escape gives it up
@@ -189,6 +191,7 @@ function renameChat(row, c) {
     if (done) return;
     done = true;
     if (keep) { c.title = input.value.trim(); chatStore.put(H.cleanChat(c)); }
+    input.remove();
     renderSidebar();
   };
   const imeKey = StrataIme.watch(input);              // Enter and Escape inside an IME conversion are the IME's (#5071)
@@ -228,7 +231,7 @@ function renderParent() {
 // ------------------------------------------------------------------ edit, regenerate, go back (#2615, #3823)
 // Every change keeps the messages it replaced for one Undo: a new question, another chat or a reload ends it. The controls
 // are off while an answer is written (stop it first), while something is open, and while a message waits to be sent.
-const historyLocked = () => !!busy || !!panel || !!pending;
+const historyLocked = () => !!chat.busy || !!panel || !!chat.pending;
 function clearUndo() { undoState = null; renderUndoBar(); }
 function renderUndoBar() {
   let el = $("history-undo");
@@ -247,8 +250,8 @@ function renderUndoBar() {
 }
 // replace the messages with `next`; text says what happened, for the Undo bar
 function commit(next, text) {
-  undoState = {messages, text, inserted: undefined, draftBefore: null};
-  setMessages(next);
+  undoState = {messages: chat.messages, text, inserted: undefined, draftBefore: null};
+  chat.messages = next;
   saveChat();
   renderChat();
   return undoState;
@@ -256,10 +259,10 @@ function commit(next, text) {
 function undoHistory() {
   if (!settings.chatEdit || !undoState || historyLocked()) return false;
   const u = undoState;
-  setMessages(u.messages);
+  chat.messages = u.messages;
   if (u.inserted !== undefined && $("input").value === u.inserted && u.draftBefore) {   // the box still holds what the rewind put there
     $("input").value = u.draftBefore.text;
-    attachments = u.draftBefore.attachments;
+    chat.attachments = u.draftBefore.attachments;
     renderAttachments(); autosize();
   }
   undoState = null;
@@ -272,7 +275,7 @@ const hiddenText = (n) => tr("hist.hidden", {one: "{n} message hidden", other: "
 
 function msgActions(m, i) {
   if (!settings.chatEdit) return null;
-  if (busy && busy.msg === m) return null;              // the answer being written has no buttons until it is done
+  if (chat.busy?.msg === m) return null;              // the answer being written has no buttons until it is done
   const row = node("div", "history-actions");
   const lock = historyLocked();
   const add = (label, title, run) => {
@@ -280,7 +283,7 @@ function msgActions(m, i) {
     b.type = "button"; b.title = title; b.disabled = lock; b.onclick = run;
     row.appendChild(b);
   };
-  const last = i === messages.length - 1;
+  const last = i === chat.messages.length - 1;
   if (m.role === "assistant" || last) {
     add(tr("hist.regenerate", "Regenerate"), tr("hist.regenerateTitle", "Ask for a new answer to this question. Tools may run again."), () => regenerateAt(i));
   }
@@ -291,9 +294,9 @@ function msgActions(m, i) {
 // true when a history change may start now (and says why not when it may not)
 function historyReady() {
   if (!settings.chatEdit) return false;
-  if (busy) { stillWriting(); return false; }
+  if (chat.busy) { stillWriting(); return false; }
   if (panel) { toast("warn", tr("hist.finishFirst", "Finish what is open first"), tr("hist.finishFirstText", "Save it or press Cancel.")); return false; }
-  if (pending) { toast("warn", tr("hist.pendingFirst", "A message is waiting"), tr("hist.pendingFirstText", "Send it or take it back first.")); return false; }
+  if (chat.pending) { toast("warn", tr("hist.pendingFirst", "A message is waiting"), tr("hist.pendingFirstText", "Send it or take it back first.")); return false; }
   return true;
 }
 // the action rows under the messages follow the switch, without replacing any message (an answer may be streaming into one)
@@ -302,7 +305,7 @@ function syncActions() {
     const i = +el.dataset.i;
     const old = el.querySelector(".history-actions");
     if (old) old.remove();
-    const row = messages[i] ? msgActions(messages[i], i) : null;
+    const row = chat.messages[i] ? msgActions(chat.messages[i], i) : null;
     if (row) el.appendChild(row);
   }
 }
@@ -313,25 +316,25 @@ function closePanel() {
   if (open) open.remove();
   delete el.dataset.editing;
   panel = null;
-  setBusy(!!busy);
+  setBusy();
 }
 function regenerateAt(i) {
-  if (!historyReady()) return false;
-  const plan = H.regenerate(messages, i);
+  if (!historyReady() || !canRequest()) return false;
+  const plan = H.regenerate(chat.messages, i);
   if (!plan) return false;
-  if (H.lostAttachments(messages[plan.keep.length - 1])) {
+  if (H.lostAttachments(chat.messages[plan.keep.length - 1])) {
     toast("warn", tr("hist.lostTitle", "Attachments need to be added again"), tr("hist.lostText", "This browser kept their names, not their contents. Start a new chat and attach them again."), 7000);
     return false;
   }
   commit(plan.keep, tr("hist.replaced", "The answer was replaced"));
-  return generateReply();
+  return generateReply(chat);
 }
 
 // edit an answer: its text, in place. The old thinking and tool calls go, and so do the messages after it.
 function editAnswerAt(i) {
-  if (!historyReady() || !messages[i]) return false;
-  const m = messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
-  const later = messages.length - i - 1;
+  if (!historyReady() || !chat.messages[i]) return false;
+  const m = chat.messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
+  const later = chat.messages.length - i - 1;
   const box = node("div", "history-editor");
   box.innerHTML = "<label></label><textarea class=\"st-input\" rows=\"6\"></textarea><p class=\"muted small\"></p>" +
     "<div class=\"history-editor__actions\"><button type=\"button\" class=\"st-btn st-btn--primary\" data-edit-save></button>" +
@@ -357,15 +360,15 @@ function editAnswerAt(i) {
   el.dataset.editing = "true";
   el.appendChild(box);
   panel = {kind: "edit", index: i, el};
-  setBusy(!!busy);
+  setBusy();
   input.focus();
   input.scrollIntoView({block: "nearest"});
   return true;
 }
 function saveAnswerEdit(i, text) {
-  if (busy || !panel || panel.kind !== "edit" || panel.index !== i) return false;
+  if (chat.busy || !panel || panel.kind !== "edit" || panel.index !== i) return false;
   if (typeof text !== "string" || !text.trim()) { toast("warn", tr("hist.empty", "The answer is empty"), tr("hist.emptyText", "Write something before saving.")); return false; }
-  const plan = H.editAnswer(messages, i, text, tr("hist.edited", "Edited"));
+  const plan = H.editAnswer(chat.messages, i, text, tr("hist.edited", "Edited"));
   if (!plan) return false;
   closePanel();
   commit(plan.keep, plan.hidden ? tr("hist.editedHidden", {one: "Answer edited, {n} message hidden", other: "Answer edited, {n} messages hidden"}, {n: plan.hidden})
@@ -375,8 +378,8 @@ function saveAnswerEdit(i, text) {
 
 // "Rewind to here" asks what to do (#3823): go back HERE (this chat, with an Undo) or BRANCH (a new chat, this one stays)
 function openRewind(i) {
-  if (!historyReady() || !messages[i]) return false;
-  const m = messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
+  if (!historyReady() || !chat.messages[i]) return false;
+  const m = chat.messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
   const user = m.role === "user";
   const box = node("div", "history-panel");
   box.setAttribute("role", "group");
@@ -407,23 +410,23 @@ function openRewind(i) {
   box.onkeydown = (e) => { if (e.key === "Escape") { e.preventDefault(); closePanel(); } };
   el.appendChild(box);
   panel = {kind: "rewind", index: i, el};
-  setBusy(!!busy);
+  setBusy();
   box.querySelector("button").focus();
   box.scrollIntoView({block: "nearest"});
   return true;
 }
 function fillBox(draft) {
   $("input").value = draft.text;
-  attachments = [...draft.images, ...draft.files];
+  chat.attachments = [...draft.images, ...draft.files];
   renderAttachments();
   autosize();
   if (draft.lost) toast("warn", tr("hist.lostTitle", "Attachments need to be added again"), tr("hist.lostText2", "This browser kept their names, not their contents. Attach them again."), 7000);
 }
 function rewindHere(i) {
-  if (!settings.chatEdit || busy || pending || !panel || panel.kind !== "rewind") return false;     // called from the open panel
-  const plan = H.rewind(messages, i);
+  if (!settings.chatEdit || chat.busy || chat.pending || !panel || panel.kind !== "rewind") return false;     // called from the open panel
+  const plan = H.rewind(chat.messages, i);
   if (!plan) return false;
-  const draftBefore = {text: $("input").value, attachments: attachments.slice()};
+  const draftBefore = {text: $("input").value, attachments: chat.attachments.slice()};
   closePanel();
   const u = commit(plan.keep, plan.hidden ? hiddenText(plan.hidden) : tr("hist.nothingHidden", "Back at this message"));
   if (plan.draft) { u.draftBefore = draftBefore; fillBox(plan.draft); u.inserted = $("input").value; }
@@ -431,14 +434,12 @@ function rewindHere(i) {
   return true;
 }
 function branchHere(i) {
-  if (!listOn || busy || pending || !panel || panel.kind !== "rewind") return false;
-  const plan = H.rewind(messages, i);
+  if (!listOn || chat.busy || chat.pending || !panel || panel.kind !== "rewind") return false;
+  const plan = H.rewind(chat.messages, i);
   if (!plan) return false;
   closePanel();
-  const prev = chatId;
-  const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled())}));
-  chats.push(c);
-  showChat(c);
+  const prev = chat.id;
+  addChat(H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled())})));
   if (plan.draft) fillBox(plan.draft);
   $("input").focus();
   toast("info", tr("branch.started", "Branch started"), tr("branch.startedText", "The chat you were in is unchanged, in the list on the left."), 8000,

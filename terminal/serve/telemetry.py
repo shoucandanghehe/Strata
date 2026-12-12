@@ -1863,7 +1863,8 @@ class Telemetry:
             with self.lock:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                          "disk_read_mb", "tok_s", "prefill_tok_s_mean", "sample_s", "active_requests",
+                          "decode_tok_s", "prefill_tok_s", "stream_tok_s", "ttft_p50_s", "ttft_p95_s", "ttft_count"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._wait_next()

@@ -250,6 +250,11 @@ while True:
                                 print(f"BRESUME {waiting} 33 0 -1 lane=0 reused=7 prompt_read=26", flush=True)
                                 blocked[waiting] = None
                         print(f"BPROGRESS {slot} 44 reused=7 prompt_read=37 read_ms=20", flush=True)
+                if b"MANY-PAUSES" in pb:
+                    print(f"BT {slot} 65")
+                    for _ in range(65):
+                        print(f"BPAUSE {slot} {len(iids)} 1 65")
+                        print(f"BRESUME {slot} {len(iids)} 1 65 lane=0")
                 if b"STALE" in pb:
                     print("BRESUME 0 7 0 -1 lane=1")
                     print("BT 0 88")
@@ -888,6 +893,12 @@ class DynamicClients(FakeEngineCase):
                 self.assertEqual(len({r["request_id"] for r in rows}), 3)
                 self.assertEqual(live["slots"][1]["request_id"], rows[2]["request_id"])
                 self.assertEqual((rows[2]["reused"], rows[2]["prompt_read"], live["prefill_tok_s_mean"]), (7, 37, 1850))
+                activity = live["activity"]
+                self.assertEqual([r["id"] for r in activity], [r["request_id"] for r in rows])
+                self.assertEqual([(r["state"], r["position"], r["reused"], r["prefill_tok_s"]) for r in activity],
+                                 [("parked", 33, 7, 0), ("reading", 33, 7, 0), ("reading", 44, 7, 1850)])
+                self.assertEqual((live["queued"], live["prefill_tok_s"], live["decode_tok_s"]), (0, 1850, 0))
+                self.assertTrue(all(r["ttft_s"] is None and not r["generated"] for r in activity))
             finally:
                 self.release.touch()
             self.assertEqual([x.result()["choices"][0]["message"]["content"] for x in (a, b)], ["A", "B"])
@@ -897,9 +908,58 @@ class DynamicClients(FakeEngineCase):
             self.assertEqual([x["prompt_progress"] for x in chunks if "prompt_progress" in x],
                              [{"processed": 44, "total": rows[2]["prompt_tokens"], "cache": 7, "time_ms": 20}])
             self.assertEqual("".join(x["choices"][0]["delta"].get("content", "") for x in chunks), "C")
-        self.assertEqual(self.get("/metrics")["live"]["logical_requests"], [])
+        metrics = self.get("/metrics")
+        self.assertEqual(metrics["live"]["logical_requests"], [])
+        self.assertEqual(metrics["live"]["activity"], [])
+        history = {r["id"]: r for r in metrics["requests"]}
+        self.assertEqual(set(history), {r["id"] for r in activity})
+        for row, extra in zip(activity, (["parked", "reading"], ["paused", "reading"], [])):
+            finished = history[row["id"]]
+            events = finished["timeline"]
+            self.assertEqual(events[:len(row["timeline"])], row["timeline"])
+            self.assertEqual([x["state"] for x in events], ["queued", "reading", *extra, "decoding"])
+            self.assertEqual(events[0]["at_s"], 0)
+            self.assertEqual(events[-1]["at_s"], finished["ttft_s"])
+            self.assertGreaterEqual(finished["ttft_s"], row["elapsed_s"])
+            self.assertGreaterEqual(finished["elapsed_s"], finished["ttft_s"])
         self.assertEqual(self.engine.slot_held, [[], []])
         self.assertEqual(self.engine.slot_prompt, [[], []])
+
+    def test_mixed_read_and_decode_keep_both_rates_and_first_token_time(self):
+        from serve.test_stream_ownership import wait_until
+        self.start_dynamic()
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                decoding = pool.submit(self.chat, "BLOCK-X")
+                self.assertTrue(wait_until(lambda: self.get("/metrics")["live"]["decode_tok_s"] > 0))
+                reading = pool.submit(self.chat, "BLOCK-C")
+                self.assertTrue(wait_until(lambda: self.get("/metrics")["live"]["prefill_tok_s"] > 0))
+                live = self.get("/metrics")["live"]
+                first, second = live["activity"]
+                self.assertEqual((first["state"], first["generated"], first["prefill_tok_s"]), ("decoding", 4, 0))
+                self.assertEqual(first["position"], first["prompt_tokens"])
+                self.assertGreater(live["decode_tok_s"], 0)
+                self.assertEqual(live["decode_tok_s"], first["tok_s"])
+                self.assertEqual((second["state"], second["tok_s"], second["prefill_tok_s"]), ("reading", 0, 1850))
+                self.assertEqual(live["prefill_tok_s"], 1850)
+                self.assertIsNotNone(first["ttft_s"])
+                self.assertIsNone(second["ttft_s"])
+            finally:
+                self.release.touch()
+            self.assertEqual(decoding.result()["choices"][0]["message"]["content"], "cut!X")
+            self.assertEqual(reading.result()["choices"][0]["message"]["content"], "C")
+        metrics = self.get("/metrics")
+        self.assertEqual((metrics["live"]["decode_tok_s"], metrics["live"]["prefill_tok_s"]), (0, 0))
+        self.assertEqual(next(r for r in metrics["requests"] if r["id"] == first["id"])["ttft_s"], first["ttft_s"])
+
+    def test_decode_preemptions_retain_the_latest_transitions_between_polls(self):
+        self.start_dynamic()
+        self.assertEqual(self.chat("MANY-PAUSES")["choices"][0]["message"]["content"], "Aok, done.")
+        row, = self.get("/metrics")["requests"]
+        events = row["timeline"]
+        self.assertEqual([x["state"] for x in events], ["paused", "decoding"] * 64)
+        times = [row["ttft_s"], *(x["at_s"] for x in events), row["elapsed_s"]]
+        self.assertEqual(times, sorted(times))
 
     def test_legacy_permanent_rejection_is_not_a_busy_slot(self):
         self.start(2, more=("--dynamic-prefix-cache",))
@@ -983,6 +1043,8 @@ class DynamicClients(FakeEngineCase):
                                       live["outside_slots"]), (3, 3, 3, 0))
                     self.assertEqual([(s["slot"], s["client"]) for s in live["slots"]],
                                      [(0, 12345), (1, 12346), (2, 12347)])
+                    self.assertEqual({r["id"] for r in live["activity"]}, {s["request_id"] for s in live["slots"]})
+                    self.assertEqual([r["generated"] for r in live["activity"]], [1, 1, 1])
                     self.assertEqual(live["kv_pool"]["slots"], [1024] * 3)
                     self.assertEqual([s["id"] for s in self.get("/slots") if s["is_processing"]], [0, 1, 2])
                     self.assertEqual(self.get("/props")["total_slots"], 3)
@@ -1008,6 +1070,7 @@ class DynamicClients(FakeEngineCase):
             self.assertEqual([f.result()["choices"][0]["message"]["content"] for f in pending], ["D", "E"])
         live = self.get("/metrics")["live"]
         self.assertEqual((live["resident_count"], live["running"], live["logical_requests"]), (3, 0, []))
+        self.assertEqual(live["activity"], [])
         with fake_process(Path(self.tmp.name) / "fake_strata.py"):
             self.engine.restart(tries=1)
         live = self.get("/metrics")["live"]
@@ -1436,10 +1499,20 @@ class ParallelService(FakeEngineCase):
             work = self.get("/v1/telemetry")["work"]
             self.assertGreater(work["oldest_queue_s"], 0.03)
             self.assertTrue(any(row["state"] == "waiting" for row in work["requests"]))
+            live = self.get("/metrics")["live"]
+            self.assertEqual((live["queued"], live["waiting"]), (1, 1))
+            queued, = live["activity"]
+            self.assertEqual(queued["timeline"], [{"state": "queued", "at_s": 0}])
+            self.assertIsNone(queued["ttft_s"])
         finally:
             self.engine.ctl.release()
             worker.join(timeout=3)
         self.assertEqual(outcome, [])
+        metrics = self.get("/metrics")
+        self.assertEqual((metrics["live"]["activity"], metrics["live"]["queued"]), ([], 0))
+        finished, = metrics["requests"]
+        self.assertEqual(finished["id"], queued["id"])
+        self.assertGreaterEqual(finished["ttft_s"], queued["elapsed_s"])
 
     def test_batch_groups_auto_follows_the_engine(self):
         """--batch-groups auto: the engine picks the groups and says so (INFO batch_groups=G); the server spreads the

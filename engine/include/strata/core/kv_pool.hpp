@@ -101,6 +101,7 @@ public:
     int64_t reclaimable_cells(const std::vector<const SessionState*>& sessions,
                               const std::vector<const Reservation*>& reservations) const;
     int64_t free_cells() const { return map_.free_chunks() * chunk_cells(); }
+    int64_t shared_cells() const { return map_.shared_chunks() * chunk_cells(); }
     int64_t total_cells() const { return map_.n_chunks() * chunk_cells(); }
     int64_t chunk_cells() const { return page_size_ << kChunkShift; }
     uint64_t pinned_bytes() const { return pinned_bytes_; }

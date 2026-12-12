@@ -3502,20 +3502,25 @@ class LiveRate(unittest.TestCase):
         engine.can_stop = False
         engine.max_context = 262144
         engine.prefill_tok_s_mean = 9999.0
+        engine.lines.put("RESUME 8000")
         engine.lines.put("PP 10000 12000 2000 1000.0")  # 8000 cached, 2000 newly read in two seconds
+        engine.lines.put("T 120")
         engine.lines.put("DONE 1 12000 4000 10 stop 0 0 8000")
-        gen = engine.generate([1], 1, {}, threading.Event())
-        self.assertIsNone(next(gen))
+        self.svc.engine = engine
+        gen = self.svc.run([1] * 12000, False, None, 1, {}, threading.Event())
+        self.assertEqual(next(gen), ("ping", None))
         self.assertEqual(engine.progress, (10000, 12000))
         self.assertEqual(engine.prefill_tok_s_mean, 1000.0)
-        self.svc.engine = engine
-        self.svc.status.update(busy=True, first_token=None)
-        self.assertEqual(self.metrics()["live"]["prefill_tok_s_mean"], 1000.0)
-        self.assertNotIn("prefill_tok_s", self.metrics()["live"])
+        live = self.metrics()["live"]
+        self.assertEqual((live["prefill_tok_s_mean"], live["prefill_tok_s"]), (1000, 1000))
+        row, = live["activity"]
+        self.assertEqual((row["state"], row["position"], row["reused"], row["prefill_tok_s"]),
+                         ("reading", 10000, 8000, 1000))
         self.assertEqual(self.svc._prefill_tok_s_mean(), 1000.0)
-        self.svc.status.update(first_token=time.time(), generated=1)
+        self.assertEqual(next(gen)[0], "event")
         self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
-        self.assertEqual(list(gen), [])
+        self.assertEqual(self.metrics()["live"]["prefill_tok_s"], 0)
+        self.assertEqual(list(gen)[-1][0], "done")
         timings = request_timings(12000, 1, engine.last)
         self.assertEqual(timings["prompt_per_second"], 1000.0)
         engine.lines.put("PP 8000 12000")
@@ -3524,7 +3529,6 @@ class LiveRate(unittest.TestCase):
         next(gen)
         self.assertIsNone(engine.prefill_tok_s_mean)
         list(gen)
-        self.svc.status["busy"] = False
         self.assertIsNone(self.metrics()["live"]["prefill_tok_s_mean"])
 
     def test_live_reused_is_the_resumed_prefix(self):

@@ -45,6 +45,28 @@ int main() {
     StageSampler disabled_stages(4, false);
     disabled_stages.launch(0, t0);
     if (disabled_stages.sample(t0 + std::chrono::seconds(2), true)) return 12;
+
+    strata::core::V3DecodeSampler v3;
+    v3.complete(t0);  // prefill only
+    if (v3.sample(t0, true)) return 13;
+    v3.request(4, 3, false);  // three DFlash2 proposals, two accepted
+    v3.request(6, 4, true);   // suffix lookup still consumes six decode rows
+    v3.request(1, 1, false);  // no proposal
+    v3.request(2, 1, false);  // rejected DFlash2 proposal still counts as a round
+    v3.complete(t0);
+    if (v3.sample(t0 + std::chrono::milliseconds(499), false)) return 14;
+    const auto mixed = v3.sample(t0 + std::chrono::milliseconds(500), false);
+    if (!mixed || mixed->windows != 1 || mixed->requests != 4 || mixed->rows != 13 ||
+        mixed->df2_rounds != 2 || mixed->df2_proposed != 4 || mixed->df2_accepted != 2 ||
+        mixed->last_requests != 4 || mixed->last_rows != 13) return 15;
+    v3.request(3, 3, false);
+    v3.complete(t0 + std::chrono::milliseconds(510));
+    v3.complete(t0 + std::chrono::milliseconds(520));  // prefill must not replace the latest decode width
+    const auto final = v3.sample(t0 + std::chrono::milliseconds(530), true);
+    if (!final || final->windows != 2 || final->requests != 5 || final->rows != 16 ||
+        final->df2_rounds != 3 || final->df2_proposed != 6 || final->df2_accepted != 4 ||
+        final->last_requests != 1 || final->last_rows != 3) return 16;
+    if (v3.sample(t0 + std::chrono::seconds(2), true)) return 17;
     std::puts("batch telemetry sampler: OK");
     return 0;
 }

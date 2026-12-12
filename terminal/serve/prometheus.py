@@ -73,11 +73,15 @@ def render(m: dict, lat: dict) -> str:
     busy = live.get("state") in ("reading", "generating")
     ctx = _num((m.get("engine") or {}).get("max_context"), 0)
     used = _num(live.get("prompt_tokens")) + _num(live.get("generated")) if busy else 0
-    # "parallel": live.running / live.waiting count the requests together (waiting: for a slot or the control lines)
-    metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.",
-           _num(live.get("running"), int(busy)))
-    metric("vllm:num_requests_waiting", "gauge", "Requests waiting for their turn.",
-           _num(live.get("queued")) + _num(live.get("waiting")))
+    waiting = _num(live.get("queued"))
+    if "activity" in live:
+        # queued already includes engine waiters; running also includes paused requests and waiters.
+        running = sum(row["state"] in ("reading", "decoding") for row in live["activity"])
+    else:
+        running = _num(live.get("running"), int(busy))
+        waiting += _num(live.get("waiting"))
+    metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.", running)
+    metric("vllm:num_requests_waiting", "gauge", "Requests waiting for their turn.", waiting)
     metric("vllm:kv_cache_usage_perc", "gauge", "The running request's share of the context (1 = full).",
            round(min(1.0, used / ctx), 4) if ctx else 0)
     metric("vllm:prompt_tokens_total", "counter", "Prompt tokens of the finished requests.",

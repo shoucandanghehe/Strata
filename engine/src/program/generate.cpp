@@ -18328,6 +18328,17 @@ int main(int argc, char** argv) {
                         (long long) sample->elapsed_ms);
             std::fflush(stdout);
         };
+        strata::core::V3DecodeSampler v3_decode;
+        auto report_v3 = [&](bool flush) {
+            if (!v3) return;
+            const auto s = v3_decode.sample(Clock::now(), flush);
+            if (!s) return;
+            std::printf("V3STAT %llu %llu %llu %llu %llu %llu %d %d\n",
+                        (unsigned long long) s->windows, (unsigned long long) s->requests, (unsigned long long) s->rows,
+                        (unsigned long long) s->df2_rounds, (unsigned long long) s->df2_proposed,
+                        (unsigned long long) s->df2_accepted, s->last_requests, s->last_rows);
+            std::fflush(stdout);
+        };
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         // BCO <slot> <ids> (research, PAR-H; STRATA_COALESCE_PREFILL on the server): prompts of waiting requests, read in
@@ -18450,6 +18461,15 @@ int main(int argc, char** argv) {
                 int64_t detached = 0;
                 for (const auto& logical : logical_slots) detached += kv_pool.reserved_cells(logical.kv);
                 std::printf(" %lld", (long long) detached);
+                if (v3) {
+                    // A shared prefix appears in several slot totals. Count exclusive request blocks
+                    // separately from cells retained solely by a cache image or the main session.
+                    int64_t private_cells = 0;
+                    for (size_t b = 0; b < bs.size(); ++b)
+                        if (bs[b].active) private_cells += kv_pool.reclaimable_cells(*bslot_ss[0][b]);
+                    for (const auto& logical : logical_slots) private_cells += kv_pool.reclaimable_cells(logical.kv);
+                    std::printf(" shared=%lld private=%lld", (long long) kv_pool.shared_cells(), (long long) private_cells);
+                }
             }
 #endif
             std::printf("\n");
@@ -18837,6 +18857,7 @@ int main(int argc, char** argv) {
                         if (reserve_logical_with_cache(*next)) break;
                         const auto& sl = next->state;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                        report_v3(true);
                         std::printf("BDONE %d %lld pool %.1f%s\n", sl.client, (long long) sl.produced, ms, dynamic_read_stats(sl).c_str());
                         logical_slots.erase(next);
                         pool_report();
@@ -18876,6 +18897,7 @@ int main(int argc, char** argv) {
                             const auto& sl = next->state;
                             std::fprintf(stderr, "strata batch: request %d could not map its device KV/index: %s\n",
                                          sl.client, err.c_str());
+                            report_v3(true);
                             std::printf("BDONE %d %lld pool %.1f%s\n", sl.client, (long long) sl.produced,
                                         std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                                         dynamic_read_stats(sl).c_str());
@@ -19450,6 +19472,7 @@ int main(int argc, char** argv) {
                 BSlot& sl = bs[(size_t) b];
                 if (sl.active && sl.stop && (v2 || schedule.bulk(sl))) {
                     const auto now = Clock::now();
+                    report_v3(true);
                     std::printf("BDONE %d %lld cancel %.1f read=%.1f%s%s\n", client_of(b), (long long) sl.produced,
                                 sl.rd_on ? 0.0 : msd(sl.t0, now), sl.rd_on ? msd(sl.rd_t0, now) : sl.rd_ms,
                                 strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str(),
@@ -19466,6 +19489,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 std::fprintf(stderr, "strata batch: KV pool full: slot %d ends at %lld tokens\n", b, (long long) sl.p);
+                report_v3(true);
                 std::printf("BDONE %d %lld pool %.1f%s\n", client_of(b), (long long) sl.produced,
                             std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(), dynamic_read_stats(sl).c_str());
                 std::fflush(stdout);
@@ -19861,6 +19885,7 @@ int main(int argc, char** argv) {
                     prompt_rows += keep[active[a]];
                     continue;
                 }
+                if (v3) v3_decode.request(nrow[a], keep[active[a]], used_sfx[active[a]] != nullptr);
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 if (batch_mtp) {   // #5890: the slot's own counters, for its BDONE (the response's draft_n / draft_n_accepted)
@@ -19868,6 +19893,10 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
+            }
+            if (v3) {
+                v3_decode.complete(w0);
+                report_v3(false);
             }
             if (step_trace && S > prompt_rows) {
                 std::printf("BSTEP %d ", S - prompt_rows);
@@ -19930,6 +19959,7 @@ int main(int argc, char** argv) {
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                    report_v3(true);
                     std::printf("BDONE %d %lld nonfinite %.1f%s\n", client_of(b), (long long) sl.produced, ms,
                                 dynamic_read_stats(sl).c_str());
                     sl.active = false;
@@ -19950,6 +19980,7 @@ int main(int argc, char** argv) {
                         sl.p += k;
                         if (sl.stop) {
                             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.rd_t0).count();
+                            report_v3(true);
                             std::printf("BDONE %d 0 cancel 0.0 read=%.1f%s\n", client_of(b), ms, dynamic_read_stats(sl).c_str());
                             sl.active = false;
                             sl.rd_on = false;
@@ -20012,6 +20043,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         char rd_txt[40] = "";
                         if (sl.rd_ms > 0.0) std::snprintf(rd_txt, sizeof rd_txt, " read=%.1f", sl.rd_ms);
+                        report_v3(true);
                         std::printf("BDONE %d %lld %s %.1f%s%s%s\n", client_of(b), (long long) sl.produced, fin, ms, rd_txt,
                                     strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str(), dynamic_read_stats(sl).c_str());
                         sl.active = false;
@@ -21290,7 +21322,10 @@ int main(int argc, char** argv) {
             if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
                 pool_topup();
                 segpool_kick();
+                report_v3(true);
             }
+            // Dispatch and bulk prompt reads can change ownership without running a verifier window.
+            if (v3) pool_report();
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
@@ -21367,6 +21402,7 @@ int main(int argc, char** argv) {
                             }
                             if (bulk) {
                                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.rd_t0).count();
+                                report_v3(true);
                                 std::printf("BDONE %d 0 pool 0.0 read=%.1f%s\n", client_of((int) b), ms, dynamic_read_stats(sl).c_str());
                                 std::fflush(stdout);
                                 sl = BSlot{};
@@ -21415,6 +21451,7 @@ int main(int argc, char** argv) {
                         const auto waiting = std::find_if(logical_slots.begin(), logical_slots.end(),
                             [&](const auto& sl) { return sl.state.client == b; });
                         if (waiting != logical_slots.end()) {
+                            report_v3(true);
                             std::printf("BDONE %d %lld cancel %.1f%s\n", b, (long long) waiting->state.produced,
                                         std::chrono::duration<double, std::milli>(Clock::now() - waiting->state.t0).count(),
                                         dynamic_read_stats(waiting->state).c_str());
@@ -27613,6 +27650,7 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        report_v3(true);
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

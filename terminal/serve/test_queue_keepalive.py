@@ -42,11 +42,23 @@ class QueueKeepAlive(unittest.TestCase):
             seen += r.fp.readline()
         self.assertGreaterEqual(seen.count(b": keep-alive"), 2, seen)
         self.assertEqual(self.svc.status["queued"], 1)
+        live = self.svc.metrics()["live"]
+        self.assertEqual(live["queued"], 1)
+        queued, = live["activity"]
+        self.assertEqual(queued["state"], "queued")
+        self.assertIsNone(queued["ttft_s"])
         self.svc.fifo.release()
         rest = r.read()
         self.assertIn(b"[DONE]", rest)
         self.assertIn(b'"finish_reason": "stop"', rest)     # the answer ran once the turn was free
         self.assertEqual(self.svc.status["queued"], 0)
+        metrics = self.svc.metrics()
+        self.assertEqual(metrics["live"]["activity"], [])
+        finished, = metrics["requests"]
+        self.assertEqual(finished["id"], queued["id"])
+        self.assertEqual([x["state"] for x in finished["timeline"]], ["queued", "reading", "decoding"])
+        self.assertGreaterEqual(finished["ttft_s"], queued["elapsed_s"])
+        self.assertGreaterEqual(finished["elapsed_s"], finished["ttft_s"])
 
     def test_a_request_cancelled_while_queued_never_takes_the_turn(self):
         self.svc.fifo.acquire()
@@ -62,6 +74,7 @@ class QueueKeepAlive(unittest.TestCase):
         self.assertEqual([k for k, _ in rest], ["done"])
         self.assertEqual(rest[0][1]["finish"], "cancel")
         self.assertEqual(self.svc.status["queued"], 0)
+        self.assertEqual(self.svc.metrics()["live"]["activity"], [])
         self.assertTrue(self.svc.fifo.locked())            # still the other request's: we never held it
 
     def test_closing_a_queued_request_is_no_longer_queued(self):

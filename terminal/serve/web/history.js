@@ -60,7 +60,10 @@
       } catch (e) { done(null); }
     });
   }
-  const cleanChat = (c) => ({...c, messages: cleanMessages(c.messages)});
+  // Drafts (including files), waiting turns and live request controllers belong to this visit only.
+  const cleanChat = ({id, title, time, messages, parent}) => ({
+    id, title, time, messages: cleanMessages(messages), ...(parent ? {parent} : {}),
+  });
 
   // "today" | "yesterday" | "week" | "month" | "older", by calendar days back from now
   function groupKey(t, now = Date.now()) {

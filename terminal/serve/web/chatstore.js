@@ -43,20 +43,25 @@
     }
     // a request that fails because the storage is full aborts the transaction, so it fires abort rather than error
     function watch(t) {
-      const warn = () => problem(t.error && t.error.name === "QuotaExceededError" ? "quota" : "failed");
-      t.onerror = warn; t.onabort = warn;
+      return new Promise((resolve) => {
+        t.oncomplete = resolve;
+        t.onabort = () => {
+          problem(t.error && t.error.name === "QuotaExceededError" ? "quota" : "failed");
+          resolve();
+        };
+      });
     }
     function put(chat) {                                  // one record per chat: not the whole list for one message
       if (!db) return;
       const t = db.transaction("chats", "readwrite");
       t.objectStore("chats").put(chat);
-      watch(t);
+      return watch(t);
     }
     function remove(id) {
       if (!db) return;
       const t = db.transaction("chats", "readwrite");
       t.objectStore("chats").delete(id);
-      watch(t);
+      return watch(t);
     }
     return {start, all, put, remove, get usable() { return !!db; }};
   }

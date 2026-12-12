@@ -46,6 +46,54 @@ private:
     Clock::time_point first_{};
 };
 
+// Cumulative across idle periods so a reader can take deltas even if it misses a report.
+struct V3DecodeSample {
+    uint64_t windows = 0, requests = 0, rows = 0;
+    uint64_t df2_rounds = 0, df2_proposed = 0, df2_accepted = 0;
+    int last_requests = 0, last_rows = 0;
+};
+
+class V3DecodeSampler {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    // One call per decode slot, after selection and verification. Row zero is the base token.
+    void request(int rows, int kept, bool lookup) {
+        ++width_;
+        rows_ += rows;
+        if (lookup || rows == 1) return;
+        add(total_.df2_rounds, 1);
+        add(total_.df2_proposed, rows - 1);
+        add(total_.df2_accepted, kept - 1);
+    }
+
+    void complete(Clock::time_point started) {
+        if (!width_) return;  // prompt-only window
+        if (!pending_) pending_ = started;
+        add(total_.windows, 1);
+        add(total_.requests, width_);
+        add(total_.rows, rows_);
+        total_.last_requests = width_;
+        total_.last_rows = rows_;
+        width_ = rows_ = 0;
+    }
+
+    std::optional<V3DecodeSample> sample(Clock::time_point now, bool flush) {
+        if (!pending_ || (!flush && now - *pending_ < std::chrono::milliseconds(500))) return std::nullopt;
+        pending_.reset();
+        return total_;
+    }
+
+private:
+    static void add(uint64_t& count, uint64_t n) {
+        count += std::min(n, UINT64_MAX - count);
+    }
+
+    int width_ = 0, rows_ = 0;  // bounded by the verifier's row capacity
+    V3DecodeSample total_;
+    std::optional<Clock::time_point> pending_;
+};
+
 struct StageInFlightSample {
     int64_t elapsed_us = 0;
     std::vector<int64_t> in_flight_us;  // host time between a stage launch and its completed poll

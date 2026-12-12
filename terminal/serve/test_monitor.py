@@ -98,6 +98,15 @@ class Monitor(unittest.TestCase):
         summary = self.request("/api/requests")[1]["requests"][0]
         return self.request("/api/requests?id=" + summary["id"])[1]
 
+    def test_inference_history_uses_only_observed_first_tokens_for_the_percentiles(self):
+        with self.svc.status_lock:
+            self.svc.history.extend({"ttft_s": n / 10} for n in range(20, 0, -1))
+            self.svc.history.append({"ttft_s": None, "finish": "cancel"})
+        sample = self.svc._inference_sample()
+        self.assertEqual((sample["ttft_count"], sample["ttft_p50_s"], sample["ttft_p95_s"]), (20, 1.0, 1.9))
+        self.assertEqual(sample["active_requests"], 0)
+        self.assertIsNone(sample["stream_tok_s"])
+
     def test_a_request_is_completed_a_moment_after_its_reply(self):
         """The state is written in the handler's `finally`, after the reply has gone out. With that step held for 0.3 s the history
         read the moment the reply arrives still says the request is not done; `settled()` waits it out (the full suite's load did

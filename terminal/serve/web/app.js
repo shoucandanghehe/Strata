@@ -265,7 +265,7 @@ window.addEventListener("resize", fitHeader);
 // modelOp covers the button's own POST, which returns before the next poll can agree.
 let modelOp = null;
 let imageBusy = false;
-function pageBusy() { return busy != null || imageBusy; }
+function pageBusy() { return chatsBusy() || imageBusy; }
 // "generating an image" is the job a refresh can see. imageBusy is this page's POST before that phase is published. A chat
 // phase already on the metrics wins, because Stop still stops that reply.
 function imageLive(live) {
@@ -384,7 +384,7 @@ function render(m) {
   const last = (m.requests || [])[0];
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
-  const localLoad = live.state === "unloaded" && (busy != null || imageBusy);
+  const localLoad = live.state === "unloaded" && pageBusy();
   if (modelOp === "load") {
     setPill("idle", tr("model.loading", "Loading…"));
   } else if (modelOp === "unload") {
@@ -393,6 +393,14 @@ function render(m) {
     setPill("idle", tr("model.loading", "Loading…"));
   } else if (imageLive(live)) {
     setPill("reading", tr("pill.image", "Generating image…"));
+  } else if (live.activity?.length > 1) {
+    const n = phase => live.activity.filter(r => r.state === phase).length;
+    const decoding = n("decoding"), reading = n("reading"), queued = n("queued");
+    const parts = [];
+    if (decoding) parts.push(`${decoding} ` + tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.decode_tok_s, 1)}));
+    if (reading) parts.push(`${reading} ` + tr("pill.reading", "Reading prompt"));
+    if (queued) parts.push(tr("pill.queued", "{n} queued", {n: queued}));
+    setPill(decoding ? "generating" : reading ? "reading" : "queued", parts.join(" · ") || tr("pill.queued", "{n} queued", {n: live.activity.length}));
   } else if (live.state === "reading") {
     const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
     setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
@@ -404,9 +412,14 @@ function render(m) {
     setPill("idle", tr("pill.idle", "Idle"));
   }
   modelButton(live);
-  if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
-  if (tab === "monitor") renderConvCache(m.conversation_cache);
+  if (!modelOp && !localLoad && live.queued > 0 && !(live.activity?.length > 1)) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  if (tab === "monitor") {
+    const focus = document.activeElement.dataset.request;
+    const request = StrataActivity.render(m);
+    renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, request);
+    renderConvCache(m.conversation_cache);
+    if (focus) document.querySelector(`[data-request="${CSS.escape(focus)}"]`)?.focus({preventScroll: true});
+  }
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -421,8 +434,8 @@ function renderConvCache(c) {
   $("cc-card").hidden = !c;
   if (!c) return;                                  // an older server
   const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
-  $("cc-bars").hidden = !c.enabled;
-  if (c.enabled) {
+  $("cc-bars").hidden = !c.budget_mib;
+  if (c.budget_mib) {
     $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
     $("cc-slots-bar").style.width = pct(c.parked, c.slots);
     const budget = c.budget_mib * 1048576;
@@ -587,19 +600,20 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, request) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
-  const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
+  const starting = modelOp === "load" || imageNow || (chatsBusy() && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) {
     const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
     b.classList.toggle("on", lit);
   }
   const prog = $("state-progress");
+  document.querySelector(".state-card").hidden = !!live.activity && !modelOp && !imageNow && live.state !== "unloaded";
   let label = "Waiting for a request", detail = "", pct = 0;
-  if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
+  if (modelOp === "load" || (chatsBusy() && live.state === "unloaded" && !imageNow)) {
     label = "Loading";
     delete prog.dataset.tone;
     detail = "The model is loading.";
@@ -643,15 +657,15 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
   const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
-  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
+  const speed = live.activity ? avgDecode : live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
-  const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
+            live.activity ? "Decode · request avg" : live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
+  const prefill = live.activity ? avgPrefill : live.state !== "idle" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
-  spark("sp-speed", h.tok_s);
-  spark("sp-prefill", h.prefill_tok_s_mean);
+            live.activity ? "Prefill · request avg" : live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
+  spark("sp-speed", live.activity ? h.stream_tok_s : h.tok_s);
+  spark("sp-prefill", live.activity ? [] : h.prefill_tok_s_mean);
   if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
   for (const r of requests) if (r.id != null) speedWin.set(r.id, r);
   speedWin = keepNewest(speedWin, SPEED_KEPT);
@@ -742,7 +756,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
 
   // context fill (#4636): the running request in its parts, else the last one
-  renderContext(live, eng, last, on);
+  $("ctx-request").textContent = request ? `· ${request.id}` : live.state === "idle" && last ? "· Last request" : "";
+  if (request) {
+    const state = request.generated ? "generating" : "reading";
+    renderContext({...request, state, prompt_read: request.position}, eng, null, request.state === "queued" ? "queued" : state);
+  } else renderContext(live, eng, last, on);
   const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
   $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
   $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
@@ -774,7 +792,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
+      const time = r.timeline ? `<button type="button" class="request-link" data-request="${esc(r.id)}" title="View timeline · ${esc(r.id)}">${esc(t)}</button>` : esc(t);
+      return `<tr><td>${time}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
         <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
         ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
     }).join("");
@@ -1029,10 +1048,8 @@ function samplingUntouched(s) {
 }
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
-let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
-let attachments = [];                 // {name, url}
-let busy = null;                      // {controller, msg, cut, cutAfterTool}
-let pending = null;                   // a message parked while an answer is written: {text, images, files, mode}
+let chat = chatSession();
+chat.messages = store.get("chat", []);
 function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
 
 function msgEl(m, i) {
@@ -1078,7 +1095,7 @@ function msgEl(m, i) {
       `title="${esc(tr("chat.finishFromThinkingTitle", "Write an answer from what the model worked out before you stopped it. It doesn't think any further."))}">` +
       `${esc(tr("chat.finishFromThinking", "Answer from this thinking"))}</button>` +
       `<button class="st-btn st-btn--icon" data-msg-copy aria-label="${esc(tr("chat.copyAnswer", "Copy the answer"))}" title="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button></div>`;
-    updateAssistant(el, m, false);
+    updateAssistant(el, m, chat.busy?.msg === m);
   }
   const actions = msgActions(m, i);                 // edit / regenerate / rewind (chats-ui.js), when switched on
   if (actions) el.appendChild(actions);
@@ -1202,10 +1219,10 @@ function updateAssistant(el, m, streaming) {
   if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
 }
 function renderChat() {
-  const chat = $("chat");
-  chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
-  $("chat-empty").hidden = messages.length > 0;
-  messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
+  const box = $("chat");
+  box.querySelectorAll(".st-msg").forEach((e) => e.remove());
+  $("chat-empty").hidden = chat.messages.length > 0;
+  chat.messages.forEach((m, i) => box.appendChild(msgEl(m, i)));
   renderSidebar();
   renderParent();
   renderUndoBar();
@@ -1267,17 +1284,17 @@ $("chat").addEventListener("click", (e) => {
     return;
   }
   const mc = e.target.closest("[data-msg-copy]");
-  if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(messages[i].text, mc); return; }
+  if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(chat.messages[i].text, mc); return; }
   const mf = e.target.closest("[data-msg-finish]");
-  if (mf) { const m = messages[+mf.closest(".st-msg").dataset.i]; if (m) finishFromThinking(m); return; }
+  if (mf) { const m = chat.messages[+mf.closest(".st-msg").dataset.i]; if (m) finishFromThinking(m); return; }
   // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
   const sum = e.target.closest(".tool-call > summary");
   if (sum) {
     e.preventDefault();
-    const el = sum.closest(".st-msg"), m = messages[+el.dataset.i], t = m && m.tools && m.tools[+sum.parentElement.dataset.tool];
+    const el = sum.closest(".st-msg"), m = chat.messages[+el.dataset.i], t = m && m.tools && m.tools[+sum.parentElement.dataset.tool];
     if (!t) return;
     t.open = !t.open;
-    updateAssistant(el, m, !!busy && busy.msg === m);
+    updateAssistant(el, m, chat.busy?.msg === m);
   }
 });
 $("chat").addEventListener("toggle", (e) => {
@@ -1286,18 +1303,18 @@ $("chat").addEventListener("toggle", (e) => {
   if (d._auto) { d._auto = false; return; }          // our own open/close, not the user's
   d.dataset.touched = "1";
   const body = d.querySelector(".thinking");
-  if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
+  if (d.open && body.dataset.pending) { body.textContent = chat.messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
 }, true);
 
-function apiMessages() {
+function apiMessages(owner) {
   const out = [];
-  for (const m of messages) {
+  for (const m of owner.messages) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
-    } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
+    } else if (owner.busy.msg !== m) {            // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     }
   }
@@ -1336,20 +1353,24 @@ function assistantMessages(m) {
 }
 
 function busyHint() {
-  const mode = settings.whileBusy;
+  const mode = chat.whileBusy;
   return mode === "queue" ? tr("composer.hintQueue", "Enter sends when the answer is done")
        : mode === "interject" ? tr("composer.hintInterject", "Enter stops the answer here and sends now") : "";
 }
 // While an answer is written, Send is off ("wait", as always) or parks the message ("queue", "interject": Chat settings)
-const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";
-function setBusy(on) {
+const parksWhileBusy = () => chat.whileBusy === "queue" || chat.whileBusy === "interject";
+function lockChatSettings() {
+  $("s-list").disabled = $("s-edit").disabled = chatsBusy() || !!panel;
+}
+function setBusy() {
+  const on = !!chat.busy;
   $("stop-btn").hidden = !on;
   $("send-btn").disabled = (on && !parksWhileBusy()) || !!panel;
   $("input").disabled = !!panel;
   $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
                                          : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
   if (settings.chatEdit) syncActions();                 // the buttons follow the state: none under the answer being written
-  $("s-list").disabled = $("s-edit").disabled = !!busy || !!panel;      // they change the messages on the screen
+  lockChatSettings();
   renderUndoBar();
   renderPending();
 }
@@ -1357,21 +1378,15 @@ function setBusy(on) {
 // A message sent while an answer is being written (#4004). "queue": it waits and goes when the answer is done. "interject": the
 // answer stops where it is (what is written stays, marked interrupted) and the message goes at once; if a tool is running, the
 // tool finishes first. Only one message waits. Off by default: with "wait" the page does nothing, as before.
-function park(p, own) {
-  if (!parksWhileBusy()) return;
-  if (pending) { toast("warn", tr("pending.one", "A message is already waiting"), tr("pending.oneText", "Take it back or wait until it is sent.")); return; }
-  pending = {...p, mode: settings.whileBusy};
-  if (own) { attachments = []; renderAttachments(); $("input").value = ""; autosize(); }
-  if (pending.mode === "interject") requestCut();
-  setBusy(!!busy);
-}
 function requestCut() {
+  const {busy} = chat;
   if (!busy || busy.cut) return;
   if ((busy.msg.tools || []).some((t) => t.state === "running")) { busy.cutAfterTool = true; return; }   // let the tool finish
   busy.cut = true;
   busy.controller.abort();
 }
 function renderPending() {
+  const {busy, pending} = chat;
   let el = $("pending");
   if (!pending) { if (el) el.remove(); return; }
   if (!el) {
@@ -1396,77 +1411,90 @@ function renderPending() {
   el.querySelector("[data-pending-back]").textContent = tr("pending.takeBack", "Take back");
 }
 function pendingNow() {
-  if (!pending) return;
-  if (busy) { pending.mode = "interject"; requestCut(); setBusy(true); return; }
-  const p = pending;
-  pending = null;
-  setBusy(false);
-  send(p);
+  if (!chat.pending || !canRequest()) return;
+  if (chat.busy) { chat.pending.mode = "interject"; requestCut(); setBusy(); return; }
+  const p = chat.pending;
+  chat.pending = null;
+  sendTurn(chat, p);
 }
-// the waiting message goes back into the message box (a chat switch or a new chat must not lose it)
+// Only Take back (or changing this chat to "wait") returns its waiting turn to the box.
 function releasePending() {
-  if (!pending) return;
-  const p = pending;
-  pending = null;
+  if (!chat.pending) return;
+  const p = chat.pending;
+  chat.pending = null;
+  if (chat.busy) chat.busy.cutAfterTool = false;
   if (!$("input").value.trim()) $("input").value = p.text;
   else $("input").value = `${p.text}\n\n${$("input").value}`;
-  attachments = [...p.images, ...p.files, ...attachments];
+  chat.attachments = [...p.images, ...p.files, ...chat.attachments];
   renderAttachments(); autosize();
-  setBusy(!!busy);
+  setBusy();
+  renderSidebar();
 }
 // after an answer: an interrupted one sends an interjection, a finished one sends a queued message
-function settlePending(cut, finished) {
-  if (!pending) return;
-  if ((pending.mode === "interject" && cut) || (pending.mode === "queue" && finished)) {
-    const p = pending;
-    pending = null;
-    setBusy(false);
-    send(p);
+function settlePending(owner, cut, finished) {
+  const p = owner.pending;
+  if (!p) return;
+  if ((p.mode === "interject" && cut) || (p.mode === "queue" && finished)) {
+    owner.pending = null;
+    return sendTurn(owner, p);
   }
 }
 
-// the message box (or a parked message, `payload`) becomes a user turn and a reply is asked for
-async function send(payload) {
-  const own = !payload;
-  const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
-                        files: attachments.filter((a) => a.kind === "file")};
+function canRequest() {
+  if (settings.chatList && !listOn) return false; // wait for the saved chat before accepting a turn
+  if (!modelOp) return true;
+  toast("warn", tr("model.busy", "Model is busy"), $("unload-btn").title);
+  return false;
+}
+function send() {
+  if (panel || !canRequest()) return;
+  const {attachments, busy} = chat;
+  const p = {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
+             files: attachments.filter((a) => a.kind === "file")};
   if (!p.text && !p.images.length && !p.files.length) return;
-  if (panel) return;                                  // something is open above (an edit): finish it first
-  if (busy) { park(p, own); return; }
-  clearUndo();
-  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
-  if (own) {
-    attachments = [];
-    renderAttachments();
-    $("input").value = "";
-    autosize();
+  if (busy) {
+    if (!parksWhileBusy()) return;
+    if (chat.pending) { toast("warn", tr("pending.one", "A message is already waiting"), tr("pending.oneText", "Take it back or wait until it is sent.")); return; }
   }
-  return generateReply();
+  chat.attachments = [];
+  renderAttachments();
+  $("input").value = "";
+  autosize();
+  if (!busy) return sendTurn(chat, p);
+  chat.pending = {...p, mode: chat.whileBusy};
+  if (chat.pending.mode === "interject") requestCut();
+  setBusy();
+  renderSidebar();
+}
+function sendTurn(owner, p) {
+  if (owner === chat) clearUndo();
+  owner.messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
+  return generateReply(owner);
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
 // with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
-const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
-const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
+const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(chat.messages, m, !!chat.busy);
 function finishFromThinking(m) {
-  if (!canFinishFromThinking(m)) return;
+  if (!canFinishFromThinking(m) || !canRequest()) return;
   clearUndo();
-  return generateReply({into: m});
+  return generateReply(chat, m);
 }
-// an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
-async function generateReply(opts = {}) {
-  const finishing = !!opts.into;
-  const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
+// The stream owns the message and controller. Only the selected chat owns the DOM, which may be rebuilt mid-answer.
+async function generateReply(owner, into) {
+  const finishing = !!into;
+  const m = into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
   if (finishing) { delete m.stopped; delete m.meta; m.fromThinking = true; }
-  else messages.push(m);
-  renderChat();
-  const el = $("chat").lastElementChild;
+  else owner.messages.push(m);
   const controller = new AbortController();
-  busy = {controller, msg: m, cut: false, cutAfterTool: false};
-  setBusy(true);
+  const busy = {controller, msg: m, cut: false, cutAfterTool: false};
+  owner.busy = busy;
+  if (owner === chat) { renderChat(); setBusy(); }
+  else { renderSidebar(); lockChatSettings(); }
   paintLive();
 
-  const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
+  const body = {model: health.model, messages: apiMessages(owner), stream: true,
                 reasoning_effort: finishing ? "none" : settings.thinking};
+  if (finishing) body.messages.push(StrataHistory.finishTurn(m.reasoning));
   if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
@@ -1483,7 +1511,12 @@ async function generateReply(opts = {}) {
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
-  const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
+  const paint = () => {
+    frame = 0;
+    if (owner !== chat) return;
+    updateAssistant($("chat").lastElementChild, m, true);
+    scrollDown();
+  };
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                    signal: controller.signal});
@@ -1529,12 +1562,16 @@ async function generateReply(opts = {}) {
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
           m.text += d.content;
         }
-        if (!frame) frame = requestAnimationFrame(paint);
+        if (owner === chat && !frame) frame = requestAnimationFrame(paint);
       }
     }
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
-    else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
+    else {
+      m.error = e.message || String(e);
+      const title = tr("toast.requestFailed", "The request failed");
+      toast("error", owner === chat ? title : `${H.chatTitle(owner, untitled())} · ${title}`, m.error, 6000);
+    }
   }
   const cut = busy.cut;                                      // an interjection ended it: kept as written, marked interrupted
   if (cut) m.interrupted = true;
@@ -1544,7 +1581,7 @@ async function generateReply(opts = {}) {
   if (n && firstAt) {
     const secs = (performance.now() - firstAt) / 1000;
     m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+             (body.experimental_speed_projection != null ? (body.experimental_speed_projection ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
@@ -1553,18 +1590,22 @@ async function generateReply(opts = {}) {
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
-  busy = null;
-  setBusy(false);
-  paintLive();
   if (frame) cancelAnimationFrame(frame);
-  updateAssistant(el, m, false);
-  saveChat();
-  scrollDown();
-  settlePending(cut, !m.stopped && !m.error);
+  // A reload can abort a pending IndexedDB transaction. Publish completion after the reply is saved.
+  await saveChat(owner);
+  owner.busy = null;
+  renderSidebar();
+  if (owner === chat) {
+    setBusy();
+    updateAssistant($("chat").lastElementChild, m, false);
+    scrollDown();
+  } else lockChatSettings();
+  paintLive();
+  return settlePending(owner, busy.cut, !m.stopped && !m.error);
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
-$("stop-btn").onclick = () => { if (busy) busy.controller.abort(); };
+$("stop-btn").onclick = () => { chat.busy?.controller.abort(); };
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -1575,22 +1616,29 @@ $("input").addEventListener("input", autosize);
 
 // one chat, as before: New chat clears it, with an Undo (with the saved-chats list on, its own New chat button does this job)
 $("new-btn").onclick = () => {
-  if (busy) { stillWriting(); return; }
+  if (chat.busy) { stillWriting(); return; }
   if (panel) { closePanel(); }
   clearUndo();
   releasePending();
-  if (!messages.length) return;
-  const backup = messages;
+  if (!chat.messages.length) return;
+  const backup = chat;
   clearToolMedia();
-  messages = [];
+  chat = chatSession();
+  chat.attachments = backup.attachments;
+  backup.attachments = [];
+  backup.draft = "";
   saveChat();
   renderChat();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (busy || messages.length) return;                         // a new question since: the cleared chat is not put back over it
-    messages = backup; saveChat(); renderChat();
+    if (listOn || chat.busy || chat.messages.length) return;       // a new question since: the cleared chat is not put back over it
+    backup.attachments = chat.attachments;
+    chat = backup;
+    saveChat();
+    renderChat();
   }});
 };
 $("export-btn").onclick = () => {
+  const {messages} = chat;
   if (!messages.length) { toast("info", tr("export.nothing", "Nothing to save yet")); return; }
   const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
     `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
@@ -1616,6 +1664,7 @@ function isTextFile(f) {
 const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
 
 function addFiles(files) {
+  const owner = chat;
   for (const f of files) {
     if (f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
@@ -1625,8 +1674,8 @@ function addFiles(files) {
         const url = r.result;
         // the original goes in at once; the preview is added to the same entry when it is ready (a message sent before that keeps none)
         const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url};
-        attachments.push(entry);
-        renderAttachments();
+        owner.attachments.push(entry);
+        if (owner === chat) renderAttachments();
         StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
       };
       r.readAsDataURL(f);
@@ -1639,8 +1688,8 @@ function addFiles(files) {
     r.onload = () => {
       const text = String(r.result);
       if (text.includes("\u0000")) { toast("warn", tr("file.notText", "Not a text file"), tr("file.binaryText", "{name} looks like a binary file.", {name: f.name})); return; }
-      attachments.push({kind: "file", name: f.name, text});
-      renderAttachments();
+      owner.attachments.push({kind: "file", name: f.name, text});
+      if (owner === chat) renderAttachments();
     };
     r.readAsText(f);
   }
@@ -1656,6 +1705,7 @@ function userText(m) {
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
 function renderAttachments() {
+  const {attachments} = chat;
   const box = $("attachments");
   box.hidden = !attachments.length;
   box.innerHTML = "";
@@ -1706,7 +1756,7 @@ function openDrawer(open) {
 }
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
-function loadDrawer(s = settings) {
+function loadDrawer(s = {...settings, whileBusy: chat.whileBusy}) {
   syncThinkingUI();
   const curThink = thinkingForFamily(s.thinking);
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === curThink));
@@ -1786,21 +1836,23 @@ $("s-reset").onclick = () => loadDrawer(DEFAULTS);
 $("s-apply").onclick = async () => {
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
-  const locked = !!busy || !!panel;
+  if (settings.chatList && !listOn) return;
+  const locked = chatsBusy() || !!panel;
   settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "wait"};
+  chat.whileBusy = settings.whileBusy;
   store.set("sampling", settings);
   StrataMath.reset();                                  // math on or off: every answer is drawn again
   if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);
   if (settings.chatEdit !== !!prev.chatEdit) { clearUndo(); syncActions(); }
-  if (settings.whileBusy === "wait" && pending) releasePending();    // "wait" parks nothing: a waiting message goes back to the box
-  setBusy(!!busy);
+  if (chat.whileBusy === "wait" && chat.pending) releasePending();    // "wait" parks nothing: a waiting message goes back to the box
+  setBusy();
   for (const el of $("chat").querySelectorAll(".st-msg--assistant")) {
-    const m = messages[+el.dataset.i];
-    updateAssistant(el, m, !!busy && busy.msg === m);  // the element send() holds stays the same while an answer streams
+    const m = chat.messages[+el.dataset.i];
+    updateAssistant(el, m, chat.busy?.msg === m);
   }
   const share = checked("s-share");
   openDrawer(false);
@@ -1831,7 +1883,7 @@ function showLanguage() {
   setSidebar(sidebarOpen, false);
   outputs();
   renderChat();
-  setBusy(!!busy);
+  setBusy();
   if (lastMetrics) render(lastMetrics);
 }
 $("lang").onchange = async () => {
@@ -1847,7 +1899,7 @@ async function start() {
   renderEmptyChat();
   initChats();
   if (settings.chatList) await setChatList(true, false);       // the saved-chats list is read before the first draw
-  setBusy(false);
+  setBusy();
   renderChat();
   // /?q=... fills the question in and focuses the box; it is never sent from the address (#4221): any page can link here,
   // and a send would go out with the API key and the MCP tools saved in this browser. The person presses Send.

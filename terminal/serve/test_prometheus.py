@@ -76,6 +76,17 @@ class Units(unittest.TestCase):
         self.assertEqual(got[("vllm:spec_decode_num_accepted_tokens_total", lab)], 30)
         self.assertEqual(got[("vllm:time_to_first_token_seconds_count", lab)], 0)
 
+    def test_engine_waiter_is_not_counted_twice_or_as_running(self):
+        live = {"running": 4, "queued": 1, "waiting": 1}
+        lat = Latencies().snapshot()
+        label = 'model_name="strata"'
+        legacy = parse(render({"live": live}, lat))
+        self.assertEqual(legacy["vllm:num_requests_waiting", label], 2)
+        live["activity"] = [{"state": s} for s in ("reading", "decoding", "parked", "queued")]
+        got = parse(render({"live": live}, lat))
+        self.assertEqual(got["vllm:num_requests_waiting", label], 1)
+        self.assertEqual(got["vllm:num_requests_running", label], 2)
+
     def test_strata_names_follow_the_json(self):
         m = {"engine": {"model": "m", "max_context": 1000},
              "live": {"state": "reading", "queued": 0, "prompt_read": 300, "prefill_tok_s_mean": 2500.0},

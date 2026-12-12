@@ -63,6 +63,10 @@ void KvChunkMap::init(int64_t n) {
 bool KvChunkMap::active() const { return n_chunks() > 0; }
 int64_t KvChunkMap::n_chunks() const { return storage_ ? (int64_t) storage_->refs.size() : 0; }
 int64_t KvChunkMap::free_chunks() const { return storage_ ? (int64_t) storage_->free.size() : 0; }
+int64_t KvChunkMap::shared_chunks() const {
+    if (!storage_) return 0;
+    return std::count_if(storage_->refs.begin(), storage_->refs.end(), [](int64_t refs) { return refs > 1; });
+}
 uint64_t KvChunkMap::version() const { return storage_ ? storage_->version : 0; }
 int64_t KvChunkMap::references() const {
     return storage_ ? std::accumulate(storage_->refs.begin(), storage_->refs.end(), int64_t(0)) : 0;

@@ -39,14 +39,14 @@ export async function openPage(browser, mock, { width = 1280, height = 800, seed
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// the page's own `busy` is a top-level let of app.js: reachable by name from page.evaluate
-export const idle = (page, timeout = 15000) => page.waitForFunction(() => busy === null, { timeout });
+// Other chats can still be streaming when the selected chat is idle.
+export const idle = (page, timeout = 15000) => page.waitForFunction(() => chat.busy === null, { timeout });
 export async function say(page, text) {
   await page.click("#input");
   await page.type("#input", text);
   await page.keyboard.press("Enter");
 }
-export const assistantText = (page, i = -1) => page.evaluate((n) => { const a = messages.filter((m) => m.role === "assistant"); return a.at(n).text; }, i);
+export const assistantText = (page, i = -1) => page.evaluate((n) => { const a = chat.messages.filter((m) => m.role === "assistant"); return a.at(n).text; }, i);
 export const shot = async (page, dir, name, opts = {}) => {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, name + ".png");

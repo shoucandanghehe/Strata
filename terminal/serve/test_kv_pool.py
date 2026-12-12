@@ -231,6 +231,26 @@ class PoolLine(unittest.TestCase):
             got.append(line)
         self.assertEqual(got, ["T 5\n", "DONE 1 2 3.0 4.0 stop\n"])
 
+    def test_v3_shared_cells_and_decode_windows_reach_metrics_outside_the_token_stream(self):
+        # The same 4096-cell prefix has three owners, one detached. Count its physical cells once.
+        eng = self.pump(["POOL 20480 4096 0 8192,8192 4096 shared=4096 private=8192\n",
+                         "V3STAT 3 5 9 2 3 1 2 4\n", "T 42\n", "V3STAT 4 7 13 3 5 2 2 4\n"])
+        self.assertEqual(eng.lines.get_nowait(), "T 42\n")
+        self.assertIsNone(eng.lines.get_nowait())
+        svc, httpd, base = start(MockEngine)
+        try:
+            svc.engine.pool, svc.engine.decode_windows = eng.pool, eng.decode_windows
+            with urllib.request.urlopen(base + "/metrics", timeout=10) as response:
+                live = json.load(response)["live"]
+            self.assertEqual(live["kv_pool"], {"cells": 20480, "free": 4096, "main": 0, "slots": [8192, 8192],
+                                               "detached": 4096, "shared": 4096, "private": 8192})
+            self.assertEqual(live["decode_windows"], {"windows": 4, "request_steps": 7, "rows": 13,
+                                                      "df2_steps": 3, "df2_offered": 5, "df2_accepted": 2,
+                                                      "last_requests": 2, "last_rows": 4})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_no_slots_and_the_last_line_wins(self):
         eng = self.pump(["POOL 8192 8192 0 -\n", "POOL 8192 4096 4096 -\n"])
         self.assertEqual(eng.pool, {"cells": 8192, "free": 4096, "main": 4096, "slots": []})

@@ -399,11 +399,13 @@ void detached_prefix_relocation() {
     CHECK(prefix && (prefix->chunks() == std::vector<int32_t>{0, 1}));
     CHECK(m.reclaimable(a) == 0);
     CHECK(m.shrink(a, 0)); // the cache is now the sole prefix owner
+    CHECK(m.shared_chunks() == 0 && m.free_chunks() == 3);
 
     KvChunkMap::Reservation first, second;
     std::vector<KvChunkMap::Copy> copies;
     CHECK(m.share(first, *prefix, 2, 3, copies) && copies.empty() && m.free_chunks() == 2);
     CHECK(m.share(second, *prefix, 2, 4, copies) && copies.empty() && m.free_chunks() == 0);
+    CHECK(m.shared_chunks() == 2); // three owners each, plus three exclusive suffix chunks
     CHECK(m.reclaimable(first) == 1 && m.reclaimable(second) == 2);
     CHECK(m.reclaimable({}, {}, {&first, &second, &second}) == 3);
 
@@ -427,12 +429,14 @@ void detached_prefix_relocation() {
     CHECK(m.held(b) == 4 && m.version() == restored);
     CHECK(m.park(a, first) && m.reclaimable({b}, {}, {&first}) == 3);
     prefix.reset();
+    CHECK(m.shared_chunks() == 2); // one detached request and one attached lane
     CHECK(m.reclaimable(b) == 2 && m.reclaimable(first) == 1);
     CHECK(m.reclaimable({b, b}, {}, {&first, &first}) == 5);
 
     // Only the unrelated private suffix becomes available; the running branch still owns its prefix.
     m.release(first);
     CHECK(m.free_chunks() == 1 && m.reclaimable(b) == 4);
+    CHECK(m.shared_chunks() == 0);
     auto reused = m.retain(b, 2);
     CHECK(reused && m.share(first, *reused, 2, 3, copies) && copies.empty() && m.free_chunks() == 0);
     CHECK(m.bind(first, a) && (table_of(m, a) == std::vector<int32_t>{0, 1, 2}));

@@ -314,6 +314,18 @@ Only requests with compatible speed projection settings run together.
 `live.resident_count`, and the work assigned to them in `live.slots`. The address count can stay high
 after the memory is released. `live.logical_requests` includes requests waiting to run.
 
+On the web page, **Monitor** follows each request across lane changes. `live.activity` includes the queue and
+the phase timeline for each request. `live.decode_tok_s` and `live.prefill_tok_s` sum the rates of the requests
+decoding and reading, respectively. The charts share the sample times in `history.sample_s`.
+
+- **Host KV pool** counts physical cells. `live.kv_pool.shared` counts each block with multiple owners once.
+  Private cells belong to one active or suspended request. Retained cells belong to the cache or main session.
+  The last SSD read and the last restore have separate times: a request can use part of the image read from disk.
+- **Decode batch** shows streams and verifier rows in the last decode window, then their averages since the engine
+  started. `live.decode_windows` counts decode work only. DFlash2 acceptance is accepted draft tokens divided by
+  verified draft tokens. Accepted length divides the same count by the number of request steps with a DFlash2
+  proposal, including rounds that accepted zero. Both measures leave out the base token and suffix lookups.
+
 To measure simultaneous decoding, set `STRATA_V3_TRACE=1` and add `--decode --clients 16 --tokens 256
 --runs 3` to the native test above. The trace lists the requests in each decode step. The report includes
 the longest pause in each stream and aggregate throughput after every request has returned a first token.
