@@ -268,6 +268,24 @@ int main() {
         check(sp.put(img({20, 21, 22, 23}, 5, {20, 21}), id, err), "an entry with a checkpoint");
         auto mc = sp.best(std::vector<int32_t>{20, 21, 99}, {}, true);
         check(mc.tokens == 2 && !mc.live, "a prompt that shares only the checkpoint finds it");
+        // Scale the file bandwidth to this fixture: ~105 ms to verify the 1 MiB file,
+        // plus 50 ms to restore. The checkpoint alone is just 4 KiB.
+        SpillCost cost;
+        cost.saw_restore(50);
+        cost.read_bytes_per_ms = 10000;
+        cost.reread_tokens_per_ms = 0.008;   // 125 ms per extra token
+        auto disk = [&](int64_t ram_tokens) {
+            return sp.best(std::vector<int32_t>{20, 21, 99}, {}, true,
+#ifdef STRATA_WITH_LOOP
+                           0,
+#endif
+                           &cost, ram_tokens);
+        };
+        check(disk(0).serial == mc.serial && disk(1).tokens == 0,
+              "the whole file pays for two checkpoint tokens but not one beyond RAM");
+        cost.saw_restore(300.0);
+        check(disk(0).tokens == 0 && sp.best(std::vector<int32_t>{20, 21, 99}, {}, true).tokens == 2,
+              "a slow restore tips the decision without removing the SSD entry");
         // another model's identity: refused, the entry goes, out unchanged
         SavedConversation keep = img({1}, 1);
         check(!sp.take(mc.index, SessionFileIdentity{11, 23}, {}, keep, err) && keep.live.ids == std::vector<int32_t>({1}), "another identity: refused");
@@ -279,6 +297,15 @@ int main() {
             SavedConversation x;
             check(!ec && !sp.take(0, id, {}, x, err) && sp.size() == 0 && !fs::exists(f), "a cut file is refused and removed");
         }
+        // Both hits pay, but the extra token in the larger file saves less than the extra I/O.
+        auto shorter = img({20, 25}, 1, {20});
+        shorter.live.gdn.resize(4096);
+        cost.restore_ms = 50.0;
+        cost.reread_tokens_per_ms = 0.01;
+        check(sp.put(img({20, 21}, 2), id, err) && disk(0).tokens == 2 && sp.put(shorter, id, err) &&
+              sp.size() == 2 && disk(0).tokens == 1 && disk(1).tokens == 0,
+              "prefer the faster checkpoint to a longer live hit and keep RAM when it ties the checkpoint");
+        sp.clear();
         // larger than the whole tier: refused, nothing written
         ConversationSpill small;
         std::string e2;
@@ -361,6 +388,10 @@ int main() {
     {   // the cost rule, with l620's measured speeds (a 236 MB image written in 120 ms, read back in 220 ms; 5 prompt tokens per ms)
         SpillCost c;
         check(c.reread_tokens_per_ms == 2.0 && c.round_trip_ms(2000000) == 4.0, "the defaults: 2 tokens per ms, 1 GB/s each way");
+        check(c.saved_ms(13, 0, 312000000) < 0 && c.saved_ms(668, 0, 468000000) < 0,
+              "short checkpoint hits cannot pay for the full read at startup");
+        check(c.saved_ms(5984, 0, 468000000) > 0 && c.saved_ms(5984, 5500, 468000000) < 0,
+              "the full live hit pays from cold but not over a 5500-token RAM donor");
         for (int i = 0; i < 40; ++i) {
             c.saw_prompt(8000, 1600.0);
             c.saw_write(236000000, 120.0);
@@ -370,6 +401,7 @@ int main() {
         check(c.round_trip_ms(236000000) > 339.0 && c.round_trip_ms(236000000) < 341.0, "the round trip converges to 120 + 220 ms");
         check(!c.worth(51, 236000000), "a 51-token conversation is not worth the disk (re-read about 10 ms of tokens)");
         check(!c.worth(2000, 264000000), "a 2K one is not either here (400 ms against about 1.25 x 380 ms)");
+        check(c.saved_ms(2000, 0, 264000000) > 0, "an existing 2K entry pays to read without charging for the write again");
         check(c.worth(8000, 350000000), "an 8K one is (1600 ms against about 1.25 x 504 ms)");
         const SpillCost before = c;
         c.saw_prompt(100, 1.0);       // fewer than kMinTokens: a request's fixed costs, not the prompt speed

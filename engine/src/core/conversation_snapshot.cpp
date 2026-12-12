@@ -29,6 +29,8 @@ struct Layout {
     int format;
     int64_t cells, pooled_rows, page_size;
     size_t data, scales, pooled, value_data, value_scales;
+
+    std::array<uint64_t, 5> part_sizes() const { return {data, value_data, scales, value_scales, pooled}; }
 };
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
@@ -1037,7 +1039,27 @@ bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int6
                                 std::array<uint64_t, 5>& sizes, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
-    sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    sizes = l.part_sizes();
+    return true;
+}
+
+bool conversation_kv_read_slice(ConversationKv& header, const QsaState& st, const ModelGeometry& g,
+                                int64_t captured, int64_t upto, bool index, SessionKvSlice& slice,
+                                std::string& error) {
+    if (upto <= 0 || upto > captured) {
+        error = "conversation snapshot: invalid K/V prefix";
+        return false;
+    }
+    Layout stored{}, prefix{};
+    if (!layout(st, g, captured, index, stored, error)) return false;
+    if (!same_layout(header, stored, g)) {
+        error = "conversation snapshot: incompatible stored K/V geometry";
+        return false;
+    }
+    if (!layout(st, g, upto, index, prefix, error) || !valid(st, prefix, upto, error)) return false;
+    slice = {stored.part_sizes(), prefix.part_sizes()};
+    header.cells = prefix.cells;
+    header.pooled_rows = prefix.pooled_rows;
     return true;
 }
 

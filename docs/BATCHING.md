@@ -242,8 +242,10 @@ cache; their pool cells go back to live requests when the turn ends. The target 
 checkpoint, and DFlash2 builds its context from the new rows. API usage and the Monitor's completed requests
 report the restored token count.
 
-Set `STRATA_SSD_POOL_DIRECT_READ=1` with `--kv-share-prefix` to read a matching SSD image directly into private
-pool blocks when it fits the request's reservation. The entire file is checked before the request uses the prefix.
+Set `STRATA_SSD_POOL_DIRECT_READ=1` with `--kv-share-prefix` to read the matching KV pages directly into
+private pool blocks. A short checkpoint needs room for its own pages. The entire file is checked before
+the request uses the prefix. V2 and V3 choose the SSD entry with the largest estimated time saving over
+the best RAM prefix. If reading and restoring the entry costs more, the request continues from RAM or starts fresh.
 
 Set `STRATA_SLOT_CHUNK_PREFILL=1` with `--no-prefill-borrow` to read a lone text request in `--prefill` chunks
 directly into its assigned slot. The scheduler checks for new requests and cancellation between chunks. When

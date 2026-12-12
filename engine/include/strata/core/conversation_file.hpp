@@ -219,6 +219,11 @@ struct SessionKvReadTarget {
     size_t chunk_bytes = 0;
 };
 
+// The five parts in SessionKvSource order: validate the entire stored extent, keep only the leading prefix bytes.
+struct SessionKvSlice {
+    std::array<uint64_t, 5> stored_bytes{}, prefix_bytes{};
+};
+
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
@@ -243,6 +248,11 @@ struct SessionReadLimits {
     // straight to the destination. Chunks must remain private and alive until the parsed image is dropped;
     // on failure discard their contents, since validation may follow writes.
     std::function<SessionKvReadTarget(size_t layer, const ConversationKv&, size_t part, size_t bytes)> kv_target;
+    // Positive: load the checkpoint at this token count as live. Before any part is read, kv_slice checks the
+    // original layer header against the file's live length and replaces it with the prefix layout for kv_target.
+    int64_t prefix_tokens = 0;
+    std::function<bool(size_t layer, ConversationKv& header, int64_t captured, int64_t upto,
+                       SessionKvSlice& slice, std::string& error)> kv_slice;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

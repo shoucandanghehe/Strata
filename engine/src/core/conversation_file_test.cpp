@@ -816,6 +816,114 @@ int main() {
         check(session_phase_limit_s(0) == 60 && session_phase_limit_s(1198691396) == 60 + (1198691396 >> 22) &&
               session_phase_limit_s(UINT64_MAX) == 3600, "phase limit: 60 s + 1 s per 4 MiB, at most an hour");
     }
+    {
+        // A v1 branch read must still hash the unselected states and the unused tail of each K/V part.
+        SavedConversation saved;
+        saved.live = checkpoint(20, 1);
+        saved.checkpoints = {checkpoint(8, 2), checkpoint(16, 3), checkpoint(12, 4)};
+        for (auto& c : saved.checkpoints) c.imgs = saved.live.imgs;
+        saved.live.gdn.assign((16u << 20) + 71, 0x57);
+        auto& kv = saved.kv.emplace_back();
+        kv.cells = 20; kv.page_size = 4; kv.pooled_rows = 6;
+        kv.k = pattern(20, 13); kv.v = pattern(20, 29); kv.pooled = pattern(6, 8);
+        const auto p = dir / "projected.bin";
+        check(session_file_write(p.string(), saved, id, written, error), "write a branched session");
+        auto data = slurp(p);
+        SessionReadLimits limits;
+        limits.prefix_tokens = 12;
+        limits.kv_slice = [](size_t layer, ConversationKv& header, int64_t captured, int64_t upto,
+                             SessionKvSlice& slice, std::string&) {
+            if (layer || captured != 20 || header.cells != 20 || upto != 12) return false;
+            slice.stored_bytes = {20, 20, 0, 0, 6};
+            slice.prefix_bytes = {12, 12, 0, 0, 4};
+            header.cells = 12; header.pooled_rows = 4;
+            return true;
+        };
+        const char* inherited = std::getenv("STRATA_SESSION_BUFFERED");
+        const std::string kept = inherited ? inherited : "";
+        for (bool through : {false, true}) {
+            std::array<uint8_t, 13> target{};
+            if (through) {
+                set_env("STRATA_SESSION_BUFFERED", "1");
+                limits.kv_target = [&](size_t, const ConversationKv& header, size_t part, size_t bytes) {
+                    check(header.cells == 12 && bytes == 12, "the private target sees only the selected extent");
+                    return part == 0 ? SessionKvReadTarget{{target.data()}, 12} : SessionKvReadTarget{};
+                };
+            }
+            SavedConversation back;
+            size_t n = 0;
+            check(session_file_read(p.string(), id, back, n, error, limits) && n == written &&
+                  same_checkpoint(back.live, saved.checkpoints[2]) && back.checkpoints.size() == 1 &&
+                  same_checkpoint(back.checkpoints.front(), saved.checkpoints.front()) &&
+                  back.kv.size() == 1 && back.kv.front().k == pattern(12, 13) &&
+                  back.kv.front().v == pattern(12, 29) && back.kv.front().pooled == pattern(4, 8) &&
+                  (!through || (target.front() == 13 && target.back() == 0)),
+                  "project the exact checkpoint, earlier history and private K/V without the suffix");
+            back = {};  // drop borrowed spans before the next read into the same private target
+            for (size_t offset : {size_t(1) << 20, data.size() - 17}) {
+                data[offset] ^= 1;
+                spit(p, data);
+                SavedConversation previous;
+                previous.live.ids = {777};
+                size_t unchanged = 3;
+                check(!session_file_read(p.string(), id, previous, unchanged, error, limits) &&
+                      error.find("payload checksum mismatch") != std::string::npos &&
+                      previous.live.ids == std::vector<int32_t>{777} && unchanged == 3,
+                      "corruption in discarded bytes cannot publish a prefix");
+                data[offset] ^= 1;
+            }
+            spit(p, data);
+        }
+        set_env("STRATA_SESSION_BUFFERED", inherited ? kept.c_str() : nullptr);
+        limits.kv_target = {};
+        limits.prefix_tokens = 11;
+        check(rejects(p, id, "no checkpoint", limits), "an arbitrary shared prefix is not a checkpoint");
+    }
+    // A state vector spans the first block; the next fields and the K/V target must start at the exact next byte.
+    {
+        constexpr size_t block = 16u << 20;
+        const fs::path p = dir / "state-blocks.bin";
+        SavedConversation state;
+        state.live = checkpoint(7, 11);
+        state.live.gdn = bytes_of(block + 37, 29);
+        state.kv.emplace_back().k = {31, 32, 33};
+        check(session_file_write(p.string(), state, id, written, error), "write a multi-block state vector");
+        const char* inherited = std::getenv("STRATA_SESSION_BUFFERED");
+        const std::string kept = inherited ? inherited : "";
+        for (bool through : {false, true}) {
+            SessionReadLimits l;
+            std::array<uint8_t, 3> host{};
+            if (through) {
+                set_env("STRATA_SESSION_BUFFERED", "1");
+                l.kv_target = [&](size_t, const ConversationKv&, size_t, size_t) {
+                    return SessionKvReadTarget{{host.data()}, host.size()};
+                };
+            }
+            std::vector<uint64_t> seen;
+            l.progress = [&](uint64_t done, uint64_t total) {
+                check(total == written, "state progress uses the v1 file size");
+                seen.push_back(done);
+            };
+            SavedConversation back;
+            size_t n = 0;
+            check(session_file_read(p.string(), id, back, n, error, l) && n == written && same(state, back) &&
+                  (!through || host == std::array<uint8_t, 3>{31, 32, 33}), "multi-block state followed by K/V");
+            check(through ? seen == std::vector<uint64_t>{64, 64 + block, written}
+                          : seen == std::vector<uint64_t>{block, written}, "state progress respects block boundaries");
+        }
+        set_env("STRATA_SESSION_BUFFERED", inherited ? kept.c_str() : nullptr);
+#ifndef _WIN32
+        SessionReadLimits l;
+        l.admit = [&](uint64_t, std::string&) { fs::resize_file(p, block + 1); return true; };
+        SessionStatus st;
+        SavedConversation keep;
+        keep.live.ids = {17};
+        size_t n = 123;
+        check(!session_file_read(p.string(), id, keep, n, error, l, &st) && st.error == SessionError::io &&
+              error.find("file ends early") != std::string::npos && n == 123 && keep.live.ids == std::vector<int32_t>{17},
+              "EOF in a partly appended state vector does not publish the image");
+#endif
+    }
     // A: the SAVE's RAM preflight comes BEFORE the checkpoint is copied
     {
         std::vector<ConversationCheckpoint> chain;

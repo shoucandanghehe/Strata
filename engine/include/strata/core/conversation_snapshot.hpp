@@ -72,9 +72,14 @@ bool conversation_kv_source(SessionKvSource& source, const QsaState& state, cons
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                                 std::array<uint64_t, 5>& sizes, std::string& error);
+// Check the stored shape without requiring the destination to back more than the requested prefix.
+bool conversation_kv_read_slice(ConversationKv& header, const QsaState& state, const ModelGeometry& g,
+                                int64_t captured, int64_t upto, bool include_index, SessionKvSlice& slice,
+                                std::string& error);
 // Disk sessions: the read limits this session can ever restore - its geometry and layer range, at most
 // min(max_tokens, its cells) tokens, `max_checkpoints` checkpoints, the exact running-state sizes and the K/V part
 // sizes at that many tokens - so session_file_read refuses an oversized or foreign file before it allocates.
+// Set limits.prefix_tokens before this call to install the per-layer checkpoint projection for the read.
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
                                       const QsaState& draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);

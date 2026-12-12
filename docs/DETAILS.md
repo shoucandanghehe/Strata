@@ -870,11 +870,12 @@ system prompt with a billing header that changes on every request; the server pi
 On single-GPU CUDA, dynamic DFlash2 slots with `--no-prefill-borrow` also accept picture chats. Each request keeps its own
 image positions and uses the same RAM and SSD prefix matching as text. Image prompt chunks run in their slots, with
 verification windows for other requests between chunks. Follow-up requests reuse the prefix where both text and pictures match.
-Dynamic slots can restore a longer matching prefix from the SSD cache. A RAM hit still shares completed
-blocks when available. With `--kv-share-prefix` and `STRATA_SSD_POOL_DIRECT_READ=1`, the SSD reader fills private
-host KV blocks directly when the captured data fits the reservation. It checks the full file before the request uses
-the restored prefix. Larger captures use the regular restore path. The index and running model state are still
-restored separately; only the unread suffix is sent through prompt computation.
+V2 and V3 compare the time saved by a longer SSD prefix with the cost of reading, checking and restoring it.
+They keep the RAM match when it pays to read the extra prompt tokens again. A RAM hit still shares completed
+blocks when available. Dynamic slots check the whole SSD file but keep only the matched state, earlier
+checkpoints and the KV pages and index rows through the match. With `--kv-share-prefix` and
+`STRATA_SSD_POOL_DIRECT_READ=1`, these pages can go straight into the request's private host KV blocks,
+even when the original conversation was longer than the reservation.
 Buffered reads go into the destination spans directly. Aligned direct I/O keeps its small staging buffer for the
 file's unaligned fields. Either path avoids building and then copying a second full K/V image.
 

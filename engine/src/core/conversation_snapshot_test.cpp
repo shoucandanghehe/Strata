@@ -699,7 +699,7 @@ void pooled_snapshots() {
 
 void shared_snapshots() {
     constexpr int64_t chunk = 4LL << KvPool::kChunkShift;
-    constexpr int64_t cells = 3 * chunk, captured = 2 * chunk + 5, branch = chunk + 5;
+    constexpr int64_t cells = 3 * chunk, captured = 2 * chunk + 5, branch = chunk + 5, hit = 13;
     Fixture a(kKvInt8, 1, false, cells / 4), b(kKvInt8, 1, false, cells / 4);
     Fixture resident(kKvInt8, 0, false, cells / 4);
     auto& g = a.g;
@@ -707,8 +707,8 @@ void shared_snapshots() {
     SessionState lane_a{}, lane_b{};
     lane_a.max_cells = lane_b.max_cells = cells;
     lane_a.qsa_alloc = lane_b.qsa_alloc = 1;
-    lane_a.layer_hi = g.n_layers;
-    lane_a.gdn_alloc = g.n_gdn_layers();
+    lane_a.layer_hi = lane_b.layer_hi = g.n_layers;
+    lane_a.gdn_alloc = lane_b.gdn_alloc = g.n_gdn_layers();
     lane_a.qsa_states = &a.state;
     lane_b.qsa_states = &b.state;
     KvPool pool;
@@ -720,7 +720,11 @@ void shared_snapshots() {
     a.alloc(a.state.idx_tail, state_sizes.tail);
     a.alloc(a.state.idx_dead, state_sizes.dead);
     a.alloc(a.state.idx_block_pos, state_sizes.block_pos);
-    cuda_check(cudaMemset(lane_a.gdn_state, 0x31, state_sizes.gdn));
+    b.alloc(lane_b.gdn_state, state_sizes.gdn);
+    b.alloc(b.state.idx_tail, state_sizes.tail);
+    b.alloc(b.state.idx_dead, state_sizes.dead);
+    b.alloc(b.state.idx_block_pos, state_sizes.block_pos);
+    cuda_check(cudaMemset(lane_a.gdn_state, 0x17, state_sizes.gdn));
     cuda_check(cudaMemset(a.state.idx_tail, 0x42, state_sizes.tail));
     cuda_check(cudaMemset(a.state.idx_dead, 0x53, state_sizes.dead));
     cuda_check(cudaMemset(a.state.idx_block_pos, 0x64, state_sizes.block_pos));
@@ -732,11 +736,9 @@ void shared_snapshots() {
           qsa_kv_host_bytes() == pinned_before, "too small a combined budget fails before pinning any backing memory");
     check(pool.init(a.g, lane_a, 2 * cells, err, kv_bytes) && pool.pinned_bytes() == kv_bytes &&
           pool.attach(lane_a, err) && pool.attach(lane_b, err), "a combined budget covering the backing store exactly fits");
-    check(pool.reserve(lane_a, chunk) && pool.reserve(lane_b, chunk) &&
-          pool.reserve(lane_a, cells) && pool.reserve(lane_b, cells),
-          "reserve non-contiguous chunks and an independent final tail");
+    check(pool.reserve(lane_a, chunk) && pool.reserve(lane_b, hit) && pool.reserve(lane_a, cells),
+          "reserve non-contiguous source chunks and one private target chunk");
     const std::vector<int32_t> source_chunks{a.state.host.chunk_host[0], a.state.host.chunk_host[1]};
-    const int32_t target_tail = b.state.host.chunk_host[2];
 
     resident.fill(13);
     ConversationKv flat, expected_branch, got;
@@ -745,11 +747,16 @@ void shared_snapshots() {
           conversation_kv_restore(flat, a.state, a.g, captured, true, err), "populate the source's codes, scales and index");
     const std::vector<int32_t> ids(captured, 13);
     const std::vector<ConversationImageKey> images{{1, 1234}};
-    ConversationCheckpoint anchor;
+    ConversationCheckpoint early, anchor;
+    early.ids.assign(ids.begin(), ids.begin() + hit);
+    early.imgs = images;
+    check(ckpt_save(early, lane_a, g, err), "save the short SSD checkpoint");
+    cuda_check(cudaMemset(lane_a.gdn_state, 0x31, state_sizes.gdn));
+    cuda_check(cudaDeviceSynchronize());
     anchor.ids.assign(ids.begin(), ids.begin() + branch);
     anchor.imgs = images;
     check(ckpt_save(anchor, lane_a, g, err), "save state at the matched checkpoint");
-    const std::vector<ConversationCheckpoint> checkpoints{anchor};
+    const std::vector<ConversationCheckpoint> checkpoints{early, anchor};
     const ConversationView view{ids, images, checkpoints, true};
     SavedConversation snapshot;
     check(conversation_snapshot_save(snapshot, view, lane_a, g, nullptr, err),
@@ -771,6 +778,58 @@ void shared_snapshots() {
     const SessionFileIdentity id{1, 2};
     uint64_t bytes = 0;
     check(session_file_write(file, snapshot, id, bytes, err), "keep the old branch on disk before releasing blocks");
+    {
+        // The first 13 tokens use 16 cells. Keep a different page after them to detect any suffix write.
+        ConversationKv expected, seed;
+        resident.fill_after(177, 16);
+        cuda_check(cudaMemcpy(resident.state.idx_pooled + 3 * g.idx_key_dim, a.state.idx_dead,
+                              state_sizes.dead, cudaMemcpyDeviceToDevice));
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(expected, resident.state, g, 20, true, err), "reference with spare and guard page");
+        resident.fill_after(177, 0);
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(seed, resident.state, g, 20, true, err) &&
+              conversation_kv_restore(seed, b.state, g, 20, true, err), "seed the private target and guard page");
+        const auto first_chunk = b.state.host.chunk_host[0];
+        const auto rows = b.state.idx_pooled_rows;
+        b.state.idx_pooled_rows = 4;  // only the three completed blocks and the spare are available
+        SessionReadLimits limits;
+        limits.prefix_tokens = hit;
+        check(pool.reserved_cells(lane_b) == chunk && pool.prepare_write(lane_b, 0, hit) &&
+              conversation_session_read_limits(limits, lane_b, g, nullptr, cells, 2, err) && limits.kv_slice,
+              "prepare only the matched prefix, not the stored extent");
+        ConversationKv malformed = seed;
+        SessionKvSlice slice;
+        malformed.cells = 16;
+        malformed.pooled_rows = flat.pooled_rows;
+        check(!limits.kv_slice(0, malformed, captured, hit, slice, err),
+              "a header with prefix cells instead of the full stored extent is invalid");
+        malformed.cells = flat.cells;
+        malformed.format ^= 16;
+        check(!limits.kv_slice(0, malformed, captured, hit, slice, err), "projection rejects rotated INT8 bytes");
+        limits.kv_target = [&](size_t, const ConversationKv& image, size_t part, size_t n) {
+            return conversation_pool_read_target(image, b.state, g, hit, pool.reserved_cells(lane_b), part, n);
+        };
+        SavedConversation direct;
+        check(session_file_read(file, id, direct, bytes, err, limits) && direct.kv.size() == 1 &&
+              direct.live.ids == early.ids && direct.live.imgs == images && direct.live.gdn == early.gdn &&
+              direct.checkpoints.empty(), "project the early checkpoint, discarding both later running states");
+        const auto& k = direct.kv.front();
+        check(k.cells == 16 && k.pooled_rows == 4 && k.k.shared_size() == k.k.size() &&
+              k.v.shared_size() == k.v.size() && k.k_scale.shared_size() == k.k_scale.size() &&
+              k.v_scale.shared_size() == k.v_scale.size(), "read all four page-rounded parts directly into the pool");
+        check(conversation_snapshot_restore(direct, lane_b, g, nullptr, err) == ConversationRestore::restored,
+              "restore a projected SSD checkpoint as a whole session");
+        b.state.idx_pooled_rows = rows;
+        ConversationCheckpoint readback;
+        readback.ids = early.ids;
+        check(ckpt_save(readback, lane_b, g, err) && readback.gdn == early.gdn &&
+              conversation_kv_save(got, owned_target, g, 20, true, err) && equal(got, expected) &&
+              b.state.host.chunk_host[0] == first_chunk && pool.reserved_cells(lane_b) == chunk && equal(shared, flat),
+              "restore exact codes, scales, checkpoint spare and GDN without touching the guard or donor");
+    }
+    check(pool.reserve(lane_b, cells), "grow the private target for the whole-file read");
+    const int32_t target_tail = b.state.host.chunk_host[2];
     {
         SessionReadLimits limits;
         limits.kv_target = [&](size_t, const ConversationKv& image, size_t part, size_t n) {
@@ -813,7 +872,7 @@ void shared_snapshots() {
     check(conversation_snapshot_slice(matched, snapshot, branch, lane_a, g, nullptr, err),
           "take a checkpoint without retaining the donor's unmatched blocks");
     check(matched.live.gdn == anchor.gdn && matched.live.imgs == images &&
-          matched.checkpoints.size() == 1 && matched.pool_prefix()->chunks() == std::vector<int32_t>{source_chunks[0]},
+          matched.checkpoints.size() == 2 && matched.pool_prefix()->chunks() == std::vector<int32_t>{source_chunks[0]},
           "keep the checkpoint and just the complete reusable block");
     pool.release(lane_b);
     pool.release(lane_a);

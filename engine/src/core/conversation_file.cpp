@@ -605,32 +605,47 @@ public:
     SessionError kind() const { return !ok() ? SessionError::memory : eof_ ? SessionError::io : f_.kind(); }
     bool read(void* p, size_t n, SessionHasher* hash = nullptr) {
         uint8_t* d = static_cast<uint8_t*>(p);
-        if (pass_through_) {
-            while (n) {
-                const size_t step = progress ? kBlock - (size_t) (total_ - reported_) : kBlock;
-                const long long r = read_some(d, std::min(n, step));
-                if (r <= 0) { eof_ = r == 0; return false; }
-                const size_t c = (size_t) r;
-                if (hash) hash->update(d, c);
-                d += c; n -= c; total_ += c;
-                if (total_ == kHeader || total_ - reported_ == kBlock || total_ == expected) report();
-            }
-            return true;
-        }
-        while (n) {
-            if (at_ == have_ && !fill()) return false;
-            const size_t c = std::min(n, have_ - at_);
-            const uint8_t* s = buf_.get() + at_;
+        if (pass_through_) return read_through(d, n, hash);
+        return staged(n, hash, [&](const uint8_t* s, size_t c) {
             std::memcpy(d, s, c);
-            // Hash the just-copied bytes while the staging span is still hot.
-            if (hash) hash->update(s, c);
-            at_ += c; d += c; n -= c;
-        }
-        return true;
+            d += c;
+        });
+    }
+    bool read_bytes(std::vector<uint8_t>& v, size_t n, SessionHasher& hash) {
+        // Construct the bytes from the file instead of zeroing a large checkpoint before overwriting it.
+        v.clear();
+        v.reserve(n);
+        return staged(n, &hash, [&](const uint8_t* s, size_t c) { v.insert(v.end(), s, s + c); });
+    }
+    bool discard(size_t n, SessionHasher& hash) {
+        return staged(n, &hash, [](const uint8_t*, size_t) {});
     }
     std::optional<Ticker> progress;
     uint64_t expected = 0;
 private:
+    template<class Copy> bool staged(size_t n, SessionHasher* hash, Copy copy) {
+        while (n) {
+            if (at_ == have_ && !fill(n)) return false;
+            const size_t c = std::min(n, have_ - at_);
+            const uint8_t* s = buf_.get() + at_;
+            if (hash) hash->update(s, c);
+            copy(s, c);
+            at_ += c; n -= c;
+        }
+        return true;
+    }
+    bool read_through(uint8_t* d, size_t n, SessionHasher* hash) {
+        while (n) {
+            const size_t step = progress ? kBlock - (size_t) (total_ - reported_) : kBlock;
+            const long long r = read_some(d, std::min(n, step));
+            if (r <= 0) { eof_ = r == 0; return false; }
+            const size_t c = (size_t) r;
+            if (hash) hash->update(d, c);
+            d += c; n -= c; total_ += c;
+            if (total_ == kHeader || total_ - reported_ == kBlock || total_ == expected) report();
+        }
+        return true;
+    }
     long long read_some(uint8_t* dst, size_t bytes) {
         const auto start = trace_ ? ReadClock::now() : ReadClock::time_point{};
         const long long r = f_.read_some(dst, bytes);
@@ -647,8 +662,17 @@ private:
         if (trace_) trace_->progress += ReadClock::now() - start;
         reported_ = total_;
     }
-    bool fill() {
+    bool fill(size_t n) {
         at_ = have_ = 0;
+        if (pass_through_) {
+            // Only stage the requested bytes: the next read may go straight into a private K/V chunk.
+            if (!buf_) {
+                buf_ = aligned_block();
+                if (!buf_) throw std::bad_alloc();
+            }
+            have_ = std::min(n, kBlock);
+            return read_through(buf_.get(), have_, nullptr);
+        }
         while (have_ < kBlock) {
             const long long r = read_some(buf_.get() + have_, kBlock - have_);
             if (r < 0) return false;
@@ -776,6 +800,12 @@ struct In {
         left -= c;
         return true;
     }
+    bool skip(size_t bytes) {
+        if (bytes > left) return fail("payload ends early");
+        if (!f->discard(bytes, hash)) { kind = f->kind(); return fail("read error: " + f->error()); }
+        left -= bytes;
+        return true;
+    }
     bool u64(uint64_t& v) { return raw(&v, 8); }
     bool i64(int64_t& v) { return raw(&v, 8); }
     // `elem`: the fewest file bytes one element takes; `limit`: the most elements the caller accepts
@@ -793,14 +823,18 @@ struct In {
         v.resize((size_t) n);
         return raw(v.data(), (size_t) n * sizeof(T));
     }
-    bool buffer(ConversationKv& kv, ConversationBuffer& b, size_t part) {
+    bool vec(std::vector<uint8_t>& v, uint64_t limit = UINT64_MAX) {
         uint64_t n = 0;
-        const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
+        if (!f->read_bytes(v, (size_t) n, hash)) { kind = f->kind(); return fail("read error: " + f->error()); }
+        left -= n;
+        return true;
+    }
+    bool buffer(ConversationKv& kv, ConversationBuffer& b, size_t part, size_t n) {
         if (n && part < 4 && limits.kv_target) {
-            auto target = limits.kv_target(kv_layer, kv, part, (size_t) n);
+            auto target = limits.kv_target(kv_layer, kv, part, n);
             if (!target.chunks.empty()) {
-                const size_t chunk = target.chunk_bytes, bytes = (size_t) n;
+                const size_t chunk = target.chunk_bytes, bytes = n;
                 if (!chunk || target.chunks.size() != 1 + (bytes - 1) / chunk ||
                     std::any_of(target.chunks.begin(), target.chunks.end(), [](const uint8_t* p) { return !p; }))
                     return fail("invalid K/V read target");
@@ -815,8 +849,8 @@ struct In {
                 return true;
             }
         }
-        // Every byte is overwritten before hashing; a short read discards the unpublished image.
-        b.resize_for_overwrite((size_t) n);
+        // A short read discards the unpublished image.
+        b.resize_for_overwrite(n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
@@ -827,7 +861,16 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     if (!in.count(n, 16, in.limits.max_tokens)) return false;
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
-    const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
+    const auto& m = in.limits.max_state_bytes;
+    if (in.limits.prefix_tokens && c.ids.size() > (size_t) in.limits.prefix_tokens) {
+        // v1 has one checksum. Consume every byte but don't construct state past the requested cut.
+        for (uint64_t bytes : m) {
+            if (!in.count(n, 1, bytes)) return false;
+            if (bytes != UINT64_MAX && n != bytes) return in.fail("invalid checkpoint running-state payload");
+            if (!in.skip((size_t) n)) return false;
+        }
+        return in.u64(c.used);
+    }
     return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
@@ -848,8 +891,36 @@ bool get_payload(In& in, SavedConversation& s) {
     uint64_t n = 0;
     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
-    s.checkpoints.resize((size_t) n);
-    for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
+    const int64_t upto = in.limits.prefix_tokens;
+    const int64_t captured = (int64_t) s.live.ids.size();
+    if (upto) {
+        if (upto < 1 || upto >= captured || !in.limits.kv_slice)
+            return in.fail("invalid session prefix request");
+        if (std::any_of(s.live.ids.begin(), s.live.ids.end(), [](int32_t t) { return t < 0; }))
+            return in.fail("invalid live token metadata");
+        int64_t last = -1;
+        for (const auto& img : s.live.imgs) {
+            if (img.start <= last || img.start >= captured) return in.fail("invalid live image metadata");
+            last = img.start;
+        }
+    }
+    ConversationCheckpoint anchor;
+    s.checkpoints.reserve((size_t) n);
+    for (uint64_t i = 0; i < n; ++i) {
+        auto& c = s.checkpoints.emplace_back();
+        if (!get_checkpoint(in, c)) return false;
+        if (!upto) continue;
+        // Check against the original live history before replacing it with the matching checkpoint.
+        if (!conversation_covers(s.live, c.ids, c.imgs)) return in.fail("checkpoint is not a live prefix");
+        if (c.ids.size() >= (size_t) upto) {
+            if (c.ids.size() == (size_t) upto && anchor.ids.empty()) anchor = std::move(c);
+            s.checkpoints.pop_back();
+        }
+    }
+    if (upto) {
+        if (anchor.ids.empty()) return in.fail("no checkpoint at the requested prefix");
+        s.live = std::move(anchor);
+    }
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
     s.kv.resize((size_t) n);
     for (auto& k : s.kv) {
@@ -859,8 +930,20 @@ bool get_payload(In& in, SavedConversation& s) {
             !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
         if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
         k.format = (int) format;
-        if (!in.buffer(k, k.k, 0) || !in.buffer(k, k.v, 1) || !in.buffer(k, k.k_scale, 2) ||
-            !in.buffer(k, k.v_scale, 3) || !in.buffer(k, k.pooled, 4)) return false;
+        SessionKvSlice slice;
+        if (upto && !in.limits.kv_slice(in.kv_layer, k, captured, upto, slice, in.error)) return false;
+        std::array<ConversationBuffer*, 5> parts{&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        for (size_t part = 0; part < parts.size(); ++part) {
+            const auto& bounds = in.limits.max_kv_bytes;
+            const uint64_t limit = in.kv_layer < bounds.size() ? bounds[in.kv_layer][part] : UINT64_MAX;
+            uint64_t stored;
+            if (!in.count(stored, 1, limit)) return false;
+            const uint64_t keep = upto ? slice.prefix_bytes[part] : stored;
+            if (upto && (stored != slice.stored_bytes[part] || keep > stored))
+                return in.fail("invalid K/V payload size");
+            if (!in.buffer(k, *parts[part], part, (size_t) keep)) return false;
+            if (stored > keep && !in.skip((size_t) (stored - keep))) return false;
+        }
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;

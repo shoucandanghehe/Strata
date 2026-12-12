@@ -149,15 +149,25 @@ struct SpillCost {
     static constexpr double kAlpha = 0.3, kMargin = 1.25;
     double reread_tokens_per_ms = 2.0;
     double write_bytes_per_ms = 1.0e6, read_bytes_per_ms = 1.0e6;
+    double restore_ms = 0.0;   // measured separately from file I/O once a restore has completed
     static void blend(double& avg, double sample) {
         if (sample > 0.0 && sample < 1e300) avg = avg * (1.0 - kAlpha) + sample * kAlpha;
     }
     void saw_prompt(int64_t tokens, double ms) { if (tokens >= kMinTokens && ms > 0.0) blend(reread_tokens_per_ms, (double) tokens / ms); }
     void saw_write(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(write_bytes_per_ms, (double) bytes / ms); }
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
+    void saw_restore(double ms) {
+        if (restore_ms == 0.0) restore_ms = ms;
+        else blend(restore_ms, ms);
+    }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    // The write is sunk. Even a partial hit must read and verify the whole file, and only
+    // tokens beyond the best RAM prefix save prefill. These measurements belong to the serve thread.
+    double saved_ms(int64_t tokens, int64_t ram_tokens, uint64_t bytes) const {
+        return reread_ms(tokens - ram_tokens) - kMargin * ((double) bytes / read_bytes_per_ms + restore_ms);
+    }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
@@ -375,16 +385,17 @@ public:
     }
 
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
-    /// checkpoint, same pictures, same steering; ties prefer the newest.  Reach it by `serial` (find / take_serial).
+    /// checkpoint, same pictures, same steering; ties prefer the newest. With a cost model, maximize time saved
+    /// over RAM rather than tokens. Reach the entry by `serial` (find / take_serial).
     template <class Token>
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
 #ifdef STRATA_WITH_LOOP
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) const {
-#else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+                                  uint64_t loop_key = 0,
 #endif
+                                  const SpillCost* cost = nullptr, int64_t ram_tokens = 0) const {
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m;
+        double best_ms = 0.0;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
 #ifdef STRATA_WITH_LOOP
@@ -394,7 +405,13 @@ public:
 #endif
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > m.tokens) m = {i, n, live, e.serial};
+                if (cost) {
+                    if (n <= ram_tokens) return;
+                    const double saved = cost->saved_ms(n, ram_tokens, e.bytes);
+                    if (saved <= best_ms) return;
+                    best_ms = saved;
+                } else if (n <= m.tokens) return;
+                m = {i, n, live, e.serial};
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);

@@ -831,14 +831,23 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
     l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
     l.max_kv_bytes.assign(l.max_kv_layers, {});
-    for (size_t j = 0; j < layers; ++j) {
-        const auto& st = owned(ss, j);
+    std::vector<QsaState> shapes;
+    if (l.prefix_tokens > 0) shapes.reserve(l.max_kv_layers);
+    for (size_t j = 0; j < l.max_kv_layers; ++j) {
+        const auto& st = j < layers ? owned(ss, j) : *draft;
         const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
-        if (!conversation_kv_part_sizes(st, g, upto, true, l.max_kv_bytes[j], error)) return false;
+        if (!conversation_kv_part_sizes(st, g, upto, j < layers, l.max_kv_bytes[j], error)) return false;
+        if (l.prefix_tokens > 0) shapes.push_back(st);
     }
-    if (draft) {
-        const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
-        if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes.back(), error)) return false;
+    l.kv_slice = {};
+    if (l.prefix_tokens > 0) {
+        // Keep the descriptors by value, not references to the caller's session or draft. No pool bytes are read.
+        l.kv_slice = [shapes = std::move(shapes), layers, g](size_t layer, ConversationKv& header,
+                                                              int64_t captured, int64_t upto,
+                                                              SessionKvSlice& slice, std::string& why) {
+            if (layer >= shapes.size()) return fail(why, "invalid K/V layer");
+            return conversation_kv_read_slice(header, shapes[layer], g, captured, upto, layer < layers, slice, why);
+        };
     }
     limits = std::move(l);
     return true;

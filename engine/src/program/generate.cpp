@@ -15315,10 +15315,12 @@ int main(int argc, char** argv) {
             }
             return n + spill.clear();
         };
-        // A disk hit is loaded only after checking that its full image fits beside the live requests.
+        const bool ssd_pool_direct_read = kv_pool.sharing() &&
+            strata::program::batch_groups::switch_on(std::getenv("STRATA_SSD_POOL_DIRECT_READ"));
+        // A dynamic lane needs only the matched checkpoint and the K/V pages through that cut.
         auto read_spilled = [&](const strata::core::ConversationCache::Match& match,
                                 const strata::core::SessionState& session, const strata::core::QsaState* draft,
-                                strata::core::SavedConversation& image, bool direct_pool = false) {
+                                strata::core::SavedConversation& image, bool dynamic = false) {
             if (!spill_id) return false;
             const auto entry = spill.find(match.serial);
             if (!entry) return false;
@@ -15344,11 +15346,12 @@ int main(int argc, char** argv) {
             bool loaded = false;
             try {
                 limits.max_file_bytes = entry->bytes;
+                if (dynamic && !match.live) limits.prefix_tokens = match.tokens;
                 if (admit(strata::core::session_read_peak_bytes(entry->bytes)) &&
                     strata::core::conversation_session_read_limits(limits, session, g, draft,
                         (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) {
-                    if (direct_pool) {
-                        const auto captured = (int64_t) entry->live.ids.size();
+                    if (dynamic && ssd_pool_direct_read) {
+                        const auto captured = match.tokens;
                         const int64_t reserved = kv_pool.reserved_cells(session);
                         // SSD admissions own private chunks; the scheduler publishes the slot only after restore.
                         if (captured <= reserved && kv_pool.prepare_write(session, 0, captured)) {
@@ -18555,8 +18558,6 @@ int main(int argc, char** argv) {
             return strata::core::conversation_memory_admit(
                 mem ? std::optional<uint64_t>(mem->available) : std::nullopt, bytes, floor);
         };
-        const bool ssd_pool_direct_read = kv_pool.sharing() &&
-            strata::program::batch_groups::switch_on(std::getenv("STRATA_SSD_POOL_DIRECT_READ"));
         auto restore_dynamic_prefix = [&](BSlot& sl, strata::core::SessionState& session,
                                           strata::core::Dflash2Drafter& draft) {
             strata::core::SavedConversation disk;
@@ -18564,7 +18565,10 @@ int main(int argc, char** argv) {
             const bool from_disk = match.tokens > 0;
             const strata::core::SavedConversation* donor;
             if (from_disk) {
-                if (!read_spilled(match, session, nullptr, disk, ssd_pool_direct_read)) return true;
+                if (!read_spilled(match, session, nullptr, disk, true)) return true;
+                // The file reader promotes the validated cut to live. Still compare its identity
+                // to this request: the indexed metadata and payload are stored separately.
+                match.live = true;
                 donor = &disk;
             } else {
 #ifdef STRATA_WITH_LOOP
@@ -18583,7 +18587,11 @@ int main(int argc, char** argv) {
                 const auto found = std::find_if(donor->checkpoints.begin(), donor->checkpoints.end(), matches);
                 at = found == donor->checkpoints.end() ? nullptr : &*found;
             }
-            if (!at || (from_disk && !matches(*at))) {
+            bool compatible = at && (!from_disk || (matches(*at) && disk.cvec == sl.cvec));
+#ifdef STRATA_WITH_LOOP
+            if (from_disk && disk.loop_key != sl.loop_key) compatible = false;
+#endif
+            if (!compatible) {
                 std::fprintf(stderr, "strata batch: request %d skips a snapshot that does not match its index\n", sl.client);
                 return !kv_pool.sharing() || from_disk;
             }
@@ -18600,10 +18608,12 @@ int main(int argc, char** argv) {
                 return true;
             }
             if (!match.live && !strata::core::conversation_checkpoint_restore(*at, session, g, err)) return false;
-            if (from_disk)
+            if (from_disk) {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+                if (v2) spill_cost.saw_restore(ms);
                 std::fprintf(stderr, "strata batch: request %d restored %lld cached prompt tokens from SSD in %.1f ms\n",
-                             sl.client, (long long) match.tokens,
-                             std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count());
+                             sl.client, (long long) match.tokens, ms);
+            }
             // The target reused the prefix, but the draft starts a new epoch with no old taps.
             // begin_request names the history; only suffix/decode rows written in this epoch are visible.
             if (!draft.begin_request(sl.rd.data(), (int64_t) sl.rd.size(), match.tokens, nullptr)) return false;
@@ -18614,19 +18624,17 @@ int main(int argc, char** argv) {
             while (sl.next_rd_cut() <= sl.p) sl.rd_cuts.pop_back();
             if (!sl.rd_cuts.empty()) {
                 // A disk image is private to this read; keeping its checkpoints needs no second state allocation.
-                const bool move_disk = from_disk && ssd_pool_direct_read;
                 size_t bytes = at->bytes();
                 for (const auto& c : donor->checkpoints)
                     if (c.ids.size() < at->ids.size()) bytes += c.bytes();
-                if (bytes <= ((size_t) o.conversation_cache_mib << 20) && (move_disk || snapshot_room(bytes))) {
+                if (bytes <= ((size_t) o.conversation_cache_mib << 20) && (from_disk || snapshot_room(bytes))) {
                     try {
-                        if (move_disk) {
+                        if (from_disk) {
                             sl.checks.reserve(disk.checkpoints.size() + 1);
                             for (auto& c : disk.checkpoints)
                                 if (c.ids.size() < sl.ids.size() && std::equal(c.ids.begin(), c.ids.end(), sl.ids.begin()))
                                     sl.checks.push_back(std::move(c));
-                            sl.checks.push_back(std::move(match.live ? disk.live :
-                                disk.checkpoints[(size_t) (at - disk.checkpoints.data())]));
+                            sl.checks.push_back(std::move(disk.live));
                         } else {
                             sl.checks = strata::core::conversation_checkpoints_prefixing(donor->checkpoints, at->ids, false);
                             sl.checks.push_back(*at);
@@ -21362,6 +21370,9 @@ int main(int argc, char** argv) {
                                 auto& busy = strata::core::progress().busy;
                                 const bool was_busy = busy.exchange(true);
                                 bool read_ok;
+                                // Exclude the verifier wait above and the checkpoint and decode work below.
+                                const bool sample = v2 && dynamic_prefix_cache && n >= strata::core::SpillCost::kMinTokens;
+                                const auto prefill_begin = sample ? Clock::now() : Clock::time_point{};
                                 {
                                     const strata::kernels::MropeTableScope rope(request_positions
                                         ? request_positions + (size_t) slot_mrope_stride * 3 * b : nullptr);
@@ -21373,6 +21384,7 @@ int main(int argc, char** argv) {
                                     std::printf("ERR batch prompt: %s\n", err.c_str());
                                     return 1;
                                 }
+                                if (sample) spill_cost.saw_prompt(n, msd(prefill_begin, Clock::now()));
                                 sl.ids.insert(sl.ids.end(), tokens.begin(), tokens.end());
                                 draft.note_rows(sl.ids.data() + sl.p, n, sl.p);
                                 sl.p += n;
@@ -22604,11 +22616,11 @@ int main(int argc, char** argv) {
                             sl.pin = req_pin;
                         if (kv_pool.sharing()) set_donor(sl, ram_match(sl));
                         if (spill.enabled() && spill_id) {
+                            const auto disk = spill.best(sl.rd, sl.imgs, sl.cvec,
 #ifdef STRATA_WITH_LOOP
-                            const auto disk = spill.best(sl.rd, sl.imgs, sl.cvec, sl.loop_key);
-#else
-                            const auto disk = spill.best(sl.rd, sl.imgs, sl.cvec);
+                                                         sl.loop_key,
 #endif
+                                                         v2 ? &spill_cost : nullptr, sl.cache_match.tokens);
                             const int64_t chunk = kv_pool.chunk_cells();
                             const int64_t private_cells = v2 ? initial_extent(disk.tokens) : (cells + chunk - 1) / chunk * chunk;
                             if (disk.tokens > sl.cache_match.tokens &&
