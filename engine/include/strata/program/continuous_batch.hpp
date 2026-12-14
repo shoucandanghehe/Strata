@@ -151,6 +151,8 @@ inline int64_t backed_extent(int64_t end, int64_t chunk, int64_t context) {
     return std::min(context, ((end + chunk - 1) / chunk) * chunk);
 }
 
+enum class PrefillPolicy { Adaptive, Full, Packed };
+
 // Bulk prefill pays a fixed launch cost. Give the verifier time between useful
 // slices instead of shrinking them to a verifier window when decode is fast.
 class ContinuousBatch {
@@ -185,6 +187,13 @@ public:
     }
     int64_t rows(const std::vector<BSlot>& lanes, size_t b, int64_t chunk) const {
         const int64_t available = std::min(chunk, lanes[b].body_rows());
+        if (policy != PrefillPolicy::Adaptive) {
+            // Let the verifier retire cancellations and sample ready tails before
+            // the next large read. Otherwise the serial fallback also runs full.
+            for (const auto& r : lanes)
+                if (r.active && (r.stop || (r.rd_on && r.rd_at == r.rd.size()))) return 0;
+            return available;
+        }
         if (!chunk_text || finish_readers(lanes, chunk) || std::none_of(lanes.begin(), lanes.end(), [&](const auto& r) {
                 return r.active && !bulk(r);
             })) return available;
@@ -233,8 +242,8 @@ public:
         int64_t prompt_rows = 0;
     };
 
-    // Give each generating request its input row first. The verifier can use
-    // space left after the read budget for proposals that it can roll back.
+    // Reserve the maximum prompt footprint before taking any session pointers.
+    // Full-width policies trim it to the actual verifier width after drafting.
     Pack pack(const std::vector<BSlot>& lanes, int64_t chunk, int heads,
               BSlot::Clock::time_point now = {}) const {
         Pack plan;
@@ -248,15 +257,16 @@ public:
             if (s.rd_on) plan.reads.push_back({b, 0});
             else {
                 plan.decode.push_back(b);
-                if (now > s.last_output && s.last_output != BSlot::Clock::time_point{})
+                if (policy == PrefillPolicy::Adaptive && now > s.last_output &&
+                    s.last_output != BSlot::Clock::time_point{})
                     left_ms = std::min(left_ms, pack_ms - std::chrono::duration<double, std::milli>(now - s.last_output).count());
             }
         }
         if (plan.reads.empty() || plan.reads.size() + plan.decode.size() < 2 ||
             (int) plan.decode.size() > heads) return {};
         int64_t budget = chunk - (int64_t) plan.decode.size();
-        if (budget < (int64_t) plan.reads.size()) return {};
-        if (!plan.decode.empty()) {
+        if (budget < (policy == PrefillPolicy::Packed ? 1 : (int64_t) plan.reads.size())) return {};
+        if (policy == PrefillPolicy::Adaptive && !plan.decode.empty()) {
             if (decode_due_ms > 0) return {};
             // One launch, one latency budget, regardless of how many readers
             // are present. Round to useful tiles; the next pass uses its actual cost.
@@ -267,6 +277,19 @@ public:
                 slice = std::max<int64_t>(tile, (int64_t) rows / tile * tile);
             }
             budget = std::min(budget, std::max<int64_t>(slice, plan.reads.size()));
+        }
+        if (policy == PrefillPolicy::Packed) {
+            // Fill readers in cursor order. consumed() rotates past the first
+            // reader after a successful launch, even if its prompt is still long.
+            size_t used = 0;
+            for (auto& part : plan.reads) {
+                if (plan.prompt_rows == budget) break;
+                part.rows = std::min(lanes[part.lane].body_rows(), budget - plan.prompt_rows);
+                plan.prompt_rows += part.rows;
+                ++used;
+            }
+            plan.reads.resize(used);   // only positive segments may reach the backend
+            return plan;
         }
         // Redistribute the shares returned by short segments and checkpoint cuts.
         size_t open = plan.reads.size();
@@ -283,8 +306,27 @@ public:
         }
         return plan;
     }
+    // A full window gives drafts priority over all but the minimum positive
+    // prompt segments. Adaptive keeps the historical prompt-first budget.
+    int verify_limit(const Pack& plan, int64_t capacity, int heads, int speculation) const {
+        const int64_t minimum = policy == PrefillPolicy::Adaptive ? plan.prompt_rows :
+                                policy == PrefillPolicy::Packed ? 1 : (int64_t) plan.reads.size();
+        return window_rows((int) plan.decode.size(), (int) std::min<int64_t>(heads, capacity - minimum), speculation);
+    }
+    void fit_verifier(Pack& plan, int64_t capacity, int rows) const {
+        // Only shrink already-backed slices, by at most one verifier window.
+        // Remove packed spill first, or break equal-share ties in reverse order.
+        while (plan.prompt_rows + rows > capacity) {
+            auto& part = policy == PrefillPolicy::Packed ? plan.reads.back() :
+                *std::max_element(plan.reads.rbegin(), plan.reads.rend(),
+                                  [](const Slice& a, const Slice& b) { return a.rows < b.rows; });
+            if (--part.rows == 0) plan.reads.pop_back();
+            --plan.prompt_rows;
+        }
+    }
     void consumed(size_t lane, int64_t rows, double ms) {
         cursor = lane + 1;
+        if (policy != PrefillPolicy::Adaptive) return;
         decode_due_ms = ms;
         // A checkpoint cut or a last partial slice is not a throughput sample.
         if (rows >= bulk_floor()) ms_per_row = ms / rows;
@@ -294,6 +336,7 @@ public:
         decode_due_ms = decoded ? std::max(0.0, decode_due_ms - ms) : 0.0;
     }
 
+    PrefillPolicy policy = PrefillPolicy::Adaptive;
     bool chunk_text = false;
     int64_t short_read = 0;
     int pack_ms = 200;

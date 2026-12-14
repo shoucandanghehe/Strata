@@ -5503,6 +5503,20 @@ int main(int argc, char** argv) {
         return 2;
     }
     const bool v3 = strata::program::batch_groups::switch_on(std::getenv("STRATA_V3"));
+    using strata::program::PrefillPolicy;
+    PrefillPolicy prefill_policy = PrefillPolicy::Adaptive;
+    const char* policy_env = std::getenv("STRATA_PREFILL_POLICY");
+    const std::string policy_name = policy_env && *policy_env ? policy_env : "adaptive";
+    if (policy_name == "full") prefill_policy = PrefillPolicy::Full;
+    else if (policy_name == "packed") prefill_policy = PrefillPolicy::Packed;
+    else if (policy_name != "adaptive") {
+        std::fprintf(stderr, "strata generate: STRATA_PREFILL_POLICY must be adaptive, full or packed\n");
+        return 2;
+    }
+    if (!v3 && prefill_policy != PrefillPolicy::Adaptive) {
+        std::fprintf(stderr, "strata generate: STRATA_PREFILL_POLICY=full or packed requires STRATA_V3=1\n");
+        return 2;
+    }
     const bool step_trace = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_TRACE"));
     const char* row_budget = v3 ? std::getenv("STRATA_V3_ROWS") : nullptr;
     // The verifier reserves its largest shape at startup. Leave room for live
@@ -17477,7 +17491,13 @@ int main(int argc, char** argv) {
             strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_PACK"));
 #else
         const bool dynamic_slot_vision = false;
+        const bool packed_prefill = false;
 #endif
+        if (!packed_prefill && prefill_policy != PrefillPolicy::Adaptive) {
+            std::fprintf(stderr, "strata generate: STRATA_PREFILL_POLICY=full or packed needs CUDA V3 packed prefill "
+                                 "with STRATA_V3_PACK=1\n");
+            return 2;
+        }
         const bool pack_spec = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_PACK_SPEC"));
         const bool group_draft = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_DRAFT_GROUP"));
         const bool cost_windows = v3 && strata::program::batch_groups::switch_on(std::getenv("STRATA_V3_COST"));
@@ -17613,7 +17633,8 @@ int main(int argc, char** argv) {
                                        " batch_groups=" + std::to_string(o.batch_groups) +
                                        (dynamic_pool ? " dynamic_kv_slots=1" : "") +
                                        (v2 ? " strata_v2=1 slot_logprobs=1" : "") +
-                                       (v3 ? " strata_v3=1 batch_rows=" + std::to_string(v3_rows) : "") +
+                                       (v3 ? " strata_v3=1 batch_rows=" + std::to_string(v3_rows) +
+                                             " prefill_policy=" + policy_name : "") +
                                        (dynamic_prefix_cache ? " dynamic_prefix_cache=1" : "") +
                                        (dynamic_slot_vision ? " dynamic_slot_vision=1" : "") +
                                        (o.kv_share_prefix ? " kv_share_prefix=1" : "") +
@@ -18174,6 +18195,7 @@ int main(int argc, char** argv) {
         using strata::program::BSlot;
         using strata::program::SlotVision;
         strata::program::ContinuousBatch schedule;
+        schedule.policy = prefill_policy;
         schedule.chunk_text = v2;
         schedule.short_read = o.short_read;
         if (const char* ms = v3 ? std::getenv("STRATA_V3_PACK_MS") : nullptr; ms && *ms) {
@@ -19517,7 +19539,7 @@ int main(int argc, char** argv) {
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
-        auto batch_step = [&](const strata::program::ContinuousBatch::Pack* packed = nullptr) -> bool {
+        auto batch_step = [&](strata::program::ContinuousBatch::Pack* packed = nullptr) -> bool {
         retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -19582,16 +19604,14 @@ int main(int argc, char** argv) {
                 int act_ids[strata::kernels::kBatchMaxSlots] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) std::size(act_ids); ++b)
                     if (bs[b].active && !(packed ? bs[b].rd_on : schedule.bulk(bs[b]))) act_ids[nact++] = (int) b;
-                if (packed) {
-                    const int64_t available = std::min(sp.chunk(), sp.tap_capacity()) - packed->prompt_rows;
-                    win_cap = (int) std::min<int64_t>(win_cap, available);
-                }
                 nact_all = nact;
                 if (v3) {
                     // --lookup-max-t can be much wider than --spec. It is a suffix
                     // limit, not a reason to capture a new large graph on every step.
                     const int speculation = wide_drafts && nact > 1 ? v3_rows : S_mtp_wide;
-                    win_cap = schedule.window_rows(nact, win_cap, speculation);
+                    win_cap = packed ? schedule.verify_limit(*packed, std::min(sp.chunk(), sp.tap_capacity()),
+                                                            win_cap, speculation)
+                                     : schedule.window_rows(nact, win_cap, speculation);
                 }
                 solo_verify = !packed && batch_solo_verify && nact == 1 && !in_prompt_read && !bs[(size_t) act_ids[0]].rd_on;
                 if (solo_verify && solo_draft_policy && act_ids[0] < (int) std::size(df2_extra)) {
@@ -19830,6 +19850,7 @@ int main(int argc, char** argv) {
             Clock::time_point packed_start;
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
             if (packed) {
+                schedule.fit_verifier(*packed, std::min(sp.chunk(), sp.tap_capacity()), S);
                 using Segment = strata::prefill::Prefill::SlotSegment;
                 std::vector<Segment> segments;
                 std::vector<int64_t> tokens;
@@ -21548,7 +21569,8 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_SYCL)
                     if (packed_prefill && bulk) {
                         // Taps have one shared staging area, sized at DFlash2 setup.
-                        auto pack = schedule.pack(bs, std::min(sp.chunk(), sp.tap_capacity()), batch_df2_win_cap,
+                        const auto capacity = std::min(sp.chunk(), sp.tap_capacity());
+                        auto pack = schedule.pack(bs, capacity, batch_df2_win_cap,
                                                   cost_windows ? Clock::now() : Clock::time_point{});
                         if (!pack.reads.empty()) {
                             // Growing one lane can park a peer. Finish all reservations
@@ -21560,8 +21582,16 @@ int main(int argc, char** argv) {
                                     break;
                                 }
                             }
+                            // Confidence may award every spare row to one decoder.
+                            // Back its potential writes before drafting, even at a chunk boundary.
+                            int width = 1;
+                            if (pack_spec && prefill_policy != PrefillPolicy::Adaptive && !pack.decode.empty()) {
+                                const int n = (int) pack.decode.size();
+                                const int speculation = wide_drafts && n > 1 ? v3_rows : S_mtp_wide;
+                                width += schedule.verify_limit(pack, capacity, batch_df2_win_cap, speculation) - n;
+                            }
                             for (size_t d : pack.decode) {
-                                if (!ready || !bs[d].active || !prepare_slot_write(d, bs[d].p + 1)) {
+                                if (!ready || !bs[d].active || !prepare_slot_write(d, bs[d].p + width)) {
                                     ready = false;
                                     break;
                                 }

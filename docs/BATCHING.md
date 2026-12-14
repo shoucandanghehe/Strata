@@ -371,6 +371,11 @@ These options are available for testing:
   `STRATA_V3_PACK_MS` sets a time target for a mixed pass (default 200 ms). The last measured read
   rate sizes the next chunk. A checkpoint may shorten it. GPU load and the minimum tile can make a
   pass take longer. When all requests are reading, the full chunk is available up to the draft staging limit.
+- With `STRATA_V3_PACK=1`, set `STRATA_PREFILL_POLICY=full` to use the remaining row budget for
+  prefill after reserving decode rows, without the mixed-pass time cap or extra decode repayment.
+  `packed` also gives one reader as much of the budget as it can use before serving the next reader.
+  This can delay short prompts behind a long read and lengthen gaps between streamed tokens.
+  Leave it unset (or use `adaptive`) for the existing scheduler.
 - `STRATA_V3_CACHE_TAIL=1` saves the state after the last prompt token as well as the turn boundary.
   A follow-up that appends to that prompt can start at the new text. Edits can still use an earlier
   checkpoint. This uses a slot in the existing checkpoint budget and needs `--prompt-cache` above one.

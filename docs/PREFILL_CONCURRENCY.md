@@ -44,3 +44,24 @@
 2. **集中分配 Prefill。** 在相同总宽度下，优先处理一路，剩余空间再给下一路。例如 2,048 行中 Decode 占 16 行，第一路提示足够长时就给它余下的 2,032 行。验证能否减少每轮搬运历史 KV 和逐请求执行的开销。
 
 对照当前版本、仅保持满宽、满宽加集中分配三种策略。固定请求到达顺序和时间、输入、输出长度及初始缓存状态，分别回放纯 Prefill 和混合负载。记录总完成时间、首 token 等待、流式输出间隔、两阶段各自的吞吐和显存峰值。特别关注排在长提示之后的短请求。
+
+## 怎么回放
+
+保持同一份 Qwen4 配置、模型、输入 token 和启动参数。下面的回放脚本会启用
+`STRATA_V3=1`、`STRATA_V3_PACK=1` 和 `STRATA_V3_PACK_SPEC=1`。配置使用
+原生 DFlash2，设 `--batch 2`（或更高）、`--elastic-slot-vram` 和
+`--no-prefill-borrow`，并留足十路请求的容量；要对照上面的记录，保持 `--prefill 2048`。
+用 `STRATA_PREFILL_POLICY=adaptive`、`full`、`packed` 分别对照：不设就是
+`adaptive`。`full` 保留原有的多路分配，只改混合批次的预算；`packed` 同时
+启用集中分配。批次仍受缓冲区容量、请求边界和检查点约束。
+
+```sh
+python3 terminal/tools/prefill_concurrency.py --exe ./strata --config run.json \
+    --prompt 32k.ids --out results --gpu 0
+```
+
+每种策略都用新进程做两次冷缓存回放：纯 Prefill，或先让三路开始解码再发长提示。
+两种负载都包含稍晚送到的短提示。结果写入 `results/results.json`。先比较整组
+完成时间，再看短请求的首 token 等待、最长输出间隔和显存采样峰值。脚本同时检查
+输出长度和贪心输出是否一致。显存是整张卡的采样值，`--gpu` 是 `nvidia-smi`
+的物理设备编号。RTX 3080 对照数据需要在目标机器上跑；这里没有新的吞吐结论。

@@ -58385,6 +58385,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PREFILL_POLICY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5508,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "adaptive",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/PREFILL_CONCURRENCY.md:52",
+    "docs/BATCHING.md:374"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Choose adaptive, full-width, or concentrated prefill for CUDA V3 packed batches. Adaptive is the default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PREFILL_RAM_RESERVE_MIB",
    "backends": [
     "cuda-hip"

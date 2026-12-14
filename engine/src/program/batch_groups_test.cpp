@@ -37,6 +37,48 @@ int main() {
     std::printf("batch_groups_test\n");
     {
         using namespace strata::program;
+        ContinuousBatch packed;
+        packed.policy = PrefillPolicy::Packed;
+        std::vector<BSlot> lanes(9);
+        for (auto& r : lanes) {
+            r.active = r.rd_on = true;
+            r.rd.resize(8193);
+            r.rd_at = 1;
+        }
+        auto group = packed.pack(lanes, 2048, 16);
+        check(group.prompt_rows == 2048 && group.reads.size() == 1 &&
+              group.reads[0].lane == 0 && group.reads[0].rows == 2048,
+              "concentrate a pure prefill chunk on one of nine long readers");
+        lanes.resize(9 + 3);
+        for (auto& r : lanes) r.active = true;
+        group = packed.pack(lanes, 2048, 16);
+        check(group.decode.size() == 3 && packed.verify_limit(group, 2048, 16, 16) == 16,
+              "three decoders can verify thirteen drafts alongside packed readers");
+        packed.fit_verifier(group, 2048, 16);
+        check(group.prompt_rows == 2032 && group.reads.size() == 1 &&
+              group.reads[0].lane == 0 && group.reads[0].rows == 2032,
+              "sixteen decode rows leave 2032 prompt rows for the first reader");
+        packed.consumed(0, 2032, 959);
+        lanes[0].p += 2032;
+        lanes[0].rd_at += 2032;
+        lanes[1].rd.resize(18);   // 17 body rows; the verifier samples the last token
+        lanes[2].add_cut(9);
+        lanes[3].add_cut(2006);   // the provisional budget spills 13 rows onto lane 4
+        group = packed.pack(lanes, 2048, 16);
+        check(group.reads.size() == 4 && group.reads[3].rows == 13,
+              "reserve the maximum footprint before draft selection");
+        packed.fit_verifier(group, 2048, 16);
+        check(group.prompt_rows == 2032 && group.reads.size() == 3 &&
+              group.reads[0].lane == 1 && group.reads[0].rows == 17 &&
+              group.reads[1].lane == 2 && group.reads[1].rows == 9 &&
+              group.reads[2].lane == 3 && group.reads[2].rows == 2006,
+              "rotate past the long reader and spill across a short prompt and a checkpoint");
+        group = packed.pack(lanes, 4, 16);
+        check(group.prompt_rows == 1 && group.reads.size() == 1 && group.reads[0].rows == 1,
+              "one free row still makes progress without emitting zero-length segments");
+    }
+    {
+        using namespace strata::program;
         ContinuousBatch plan;
         check(plan.window_rows(1, 64, 8) == 8 && plan.window_rows(2, 64, 8) == 8,
               "light traffic keeps the single-stream draft budget");
@@ -200,6 +242,65 @@ int main() {
               backed_extent(4090 + 64, 4096, 1048576) == 8192 &&
               backed_extent(9999 + 64, 4096, 10000) == 10000,
               "back actual writes, grow before a crossing window, cap the final chunk at context");
+    }
+    {
+        using namespace strata::program;
+        ContinuousBatch full;
+        full.policy = PrefillPolicy::Full;
+        full.chunk_text = true;
+        full.short_read = 64;
+        std::vector<BSlot> lanes(9);
+        const auto now = BSlot::Clock::now();
+        for (size_t b = 0; b < lanes.size(); ++b) {
+            auto& r = lanes[b];
+            r.active = true;
+            r.last_output = now - std::chrono::milliseconds(959);
+            if (b < 3) continue;
+            r.rd_on = true;
+            r.rd.resize(8193);
+            r.rd_at = 1;
+        }
+        bool sustained = true;
+        for (int turn = 0; turn < 22; ++turn) {
+            auto group = full.pack(lanes, 2048, 16, now);
+            if (group.reads.size() != 6 || group.decode.size() != 3 ||
+                full.verify_limit(group, 2048, 16, 16) != 16) {
+                sustained = false;
+                break;
+            }
+            full.fit_verifier(group, 2048, 16);
+            sustained &= group.prompt_rows == 2032 && group.reads.front().lane == 3 + (size_t) turn % 6;
+            for (const auto& part : group.reads) {
+                auto& r = lanes[part.lane];
+                sustained &= (part.rows == 338 || part.rows == 339) && part.rows <= r.body_rows();
+                r.p += part.rows;
+                r.rd_at += part.rows;
+            }
+            full.consumed(group.reads.front().lane, group.prompt_rows, 959);
+        }
+        check(sustained, "22 slow mixed windows share 2032 prompt rows without a pure decode repayment");
+        lanes[3].add_cut(lanes[3].p + 9);
+        auto group = full.pack(lanes, 2048, 16, now);
+        full.fit_verifier(group, 2048, 7);
+        check(group.prompt_rows == 2041 && std::any_of(group.reads.begin(), group.reads.end(),
+              [](auto r) { return r.lane == 3 && r.rows == 9; }),
+              "unused speculative rows return to readers without crossing a checkpoint");
+        group = full.pack(lanes, 10, 16);
+        check(full.verify_limit(group, 10, 16, 16) == 4 && full.verify_limit(group, 10, 16, 1) == 3,
+              "a tiny tap budget still protects every selected reader and generating base");
+        check(full.pack(lanes, 8, 16).reads.empty() && full.pack(lanes, 2048, 2).reads.empty() &&
+              full.rows(lanes, 4, 512) == 512 && !full.finish_readers(lanes, 512),
+              "oversubscribed windows fall back to a read followed by a rotating verifier turn");
+        lanes[3].stop = true;
+        check(full.pack(lanes, 2048, 16).reads.empty() && !full.rows(lanes, 4, 512),
+              "cancelled readers yield immediately to the verifier");
+        lanes[3].stop = false;
+        lanes[3].rd_at = lanes[3].rd.size();
+        check(full.pack(lanes, 2048, 16).reads.empty() && !full.rows(lanes, 4, 512),
+              "ready tails sample before the next long read");
+        for (auto& r : lanes) r.rd_on = false;
+        check(full.reader(lanes) == lanes.size() && full.pack(lanes, 2048, 16).reads.empty(),
+              "an empty prompt backlog resumes ordinary decoding");
     }
     check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
           !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
